@@ -73,3 +73,48 @@ def test_host_os_problem(tmp_path, text, bad):
     f.write_text(text)
     assert bool(host_os_problem(f)) is bad
     assert host_os_problem(tmp_path / "missing")
+
+
+def test_with_no_drop_keeps_other_keys_and_is_idempotent():
+    import json
+
+    from capsule.commands.host import NO_DROP, with_no_drop
+
+    assert json.loads(with_no_drop(None)) == {NO_DROP: True}
+    assert json.loads(with_no_drop("  \n")) == {NO_DROP: True}
+    merged = json.loads(with_no_drop('{"log-driver": "journald", "ip-forward-no-drop": false}'))
+    assert merged == {"log-driver": "journald", NO_DROP: True}
+    assert with_no_drop('{"ip-forward-no-drop": true}') is None
+    with pytest.raises(ValueError, match="Expecting"):
+        with_no_drop("{not json")
+    with pytest.raises(ValueError, match="not a JSON object"):
+        with_no_drop("[1, 2]")
+
+
+def test_no_drop_problem(tmp_path):
+    from capsule.commands.host import no_drop_problem
+
+    f = tmp_path / "daemon.json"
+    assert "not set" in no_drop_problem(f)  # missing file
+    f.write_text('{"ip-forward-no-drop": true}')
+    assert no_drop_problem(f) is None
+    f.write_text("{oops")
+    assert "not valid" in no_drop_problem(f)
+
+
+@pytest.mark.parametrize(
+    ("out", "version"),
+    [("Docker version 29.1.2, build 890dcca\n", (29, 1)), ("Docker version 26.1.5+dfsg1, build a72d7cd\n", (26, 1))],
+)
+def test_docker_version(tmp_path, monkeypatch, out, version):
+    import stat
+
+    from capsule.commands.host import docker_version
+
+    exe = tmp_path / "dockerd"
+    exe.write_text(f"#!/bin/sh\nprintf '{out}'\n")
+    exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert docker_version() == version
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    assert docker_version() is None

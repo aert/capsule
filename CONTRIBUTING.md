@@ -201,6 +201,11 @@ Short records of the decisions that shape the code. If you want to change one, o
 **Decision.** `host.host_os_problem()` reads `/etc/os-release`; derivatives (`ID_LIKE` debian/ubuntu) pass without a version check. `setup` and `doctor` warn on anything else and carry on.
 **Consequences.** Other distributions are not blocked but not supported (setup is apt-only). Real hosts remain untested except Pop!_OS 24.04.
 
+### ADR 16: Docker on the host is made to leave VM traffic alone, not refused
+**Context.** When Docker enables IP forwarding it sets the iptables FORWARD policy to DROP, which silently cuts the Incus bridge off. Manual `DOCKER-USER` rules work but vanish when Docker restarts, and asking people to remove Docker is a big ask.
+**Decision.** Rely on Docker's own `ip-forward-no-drop` option (Docker 28+), the fix both Docker's and Incus's docs name. `capsule setup` asks, merges `"ip-forward-no-drop": true` into `/etc/docker/daemon.json` (other keys kept, backup in `daemon.json.capsule-bak`, invalid JSON left alone) and restarts Docker; without a terminal it only prints the fix. `doctor` checks the file. Docker older than 28 gets a warning (upgrade, or enable forwarding by sysctl before Docker starts), never a block (ADR 11). The version is read with `dockerd --version`, which needs no daemon access.
+**Consequences.** One persistent, self-explaining setting instead of iptables rules. The FORWARD policy stays ACCEPT, as on a host without Docker. `doctor` reads the config, not live iptables (that needs root), so a Docker not restarted since the edit is not detected.
+
 ## Development process
 
 ```mermaid

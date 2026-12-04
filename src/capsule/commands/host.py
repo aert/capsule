@@ -6,6 +6,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from capsule.errors import CapsuleError, die
 from capsule.incus import incus
 from capsule.paths import config_path
 from capsule.provision import id_warning
-from capsule.ui import green, step, warn
+from capsule.ui import confirm, green, step, warn
 from capsule.units import host_mem_mib, to_mib
 
 PRESEED = """\
@@ -73,6 +74,96 @@ def host_os_problem(path: Path = OS_RELEASE) -> str | None:
     return f"{name} is not Debian or Ubuntu based; capsule setup uses apt"
 
 
+DOCKER_DAEMON_JSON = Path("/etc/docker/daemon.json")
+NO_DROP = "ip-forward-no-drop"
+MIN_DOCKER_NO_DROP = (28, 0)
+NO_DROP_HOW = f'add "{NO_DROP}": true to {DOCKER_DAEMON_JSON}, then sudo systemctl restart docker'
+
+
+def docker_installed() -> bool:
+    return bool(shutil.which("dockerd") or shutil.which("docker"))
+
+
+def docker_version() -> tuple[int, int] | None:
+    """Docker Engine (major, minor), read without talking to the daemon; None when unknown."""
+    for exe in ("dockerd", "docker"):
+        if shutil.which(exe):
+            try:
+                out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            match = re.search(r"(\d+)\.(\d+)", out)
+            if match:
+                return int(match.group(1)), int(match.group(2))
+    return None
+
+
+def with_no_drop(text: str | None) -> str | None:
+    """daemon.json content with ip-forward-no-drop set, keeping every other key; None when already set.
+
+    Raises ValueError when the existing content is not a JSON object (capsule then leaves it alone)."""
+    data = json.loads(text) if text and text.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError("it is not a JSON object")
+    if data.get(NO_DROP) is True:
+        return None
+    data[NO_DROP] = True
+    return json.dumps(data, indent=2) + "\n"
+
+
+def no_drop_problem(path: Path = DOCKER_DAEMON_JSON) -> str | None:
+    """None when Docker is told to leave the FORWARD policy alone; else what is wrong."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        text = None
+    except OSError as error:
+        return f"cannot read {path} ({error.strerror})"
+    try:
+        return None if with_no_drop(text) is None else f"{NO_DROP} is not set in {path}"
+    except ValueError as error:
+        return f"{path} is not valid ({error})"
+
+
+def fix_docker(sudo) -> None:
+    """Stop Docker from setting the iptables FORWARD policy to DROP, which cuts the VMs off (ADR 16)."""
+    version = docker_version()
+    if version and version < MIN_DOCKER_NO_DROP:
+        warn(
+            f"Docker {version[0]}.{version[1]} on the host may cut VMs off the network (FORWARD policy DROP), and it "
+            f"is older than 28, which added '{NO_DROP}'. Upgrade Docker (docs.docker.com/engine/install), or put "
+            "net.ipv4.conf.all.forwarding=1 in /etc/sysctl.d/99-forwarding.conf and reboot"
+        )
+        return
+    path = DOCKER_DAEMON_JSON
+    try:
+        text = path.read_text() if path.exists() else None
+    except OSError:  # /etc/docker not readable by you
+        read = subprocess.run(["sudo", "cat", str(path)], capture_output=True, text=True)
+        text = read.stdout if read.returncode == 0 else None
+    try:
+        new = with_no_drop(text)
+    except ValueError as error:
+        warn(f"{path} is not valid ({error}); leaving it alone. Fix it by hand: {NO_DROP_HOW}")
+        return
+    if new is None:
+        step(f"Docker already leaves VM traffic alone ({NO_DROP} in {path})")
+        return
+    question = (
+        f"Docker is installed; by default it drops forwarded traffic, which cuts the VMs off. "
+        f"Add '{NO_DROP}: true' to {path} and restart Docker (running containers stop unless live-restore is on)?"
+    )
+    if not sys.stdin.isatty() or not confirm(question, default=True):
+        warn(f"Docker will cut VMs off the network. To fix: {NO_DROP_HOW}")
+        return
+    step(f"Setting {NO_DROP} in {path} and restarting Docker")
+    sudo("mkdir", "-p", str(path.parent))
+    if text is not None:
+        sudo("cp", "-p", str(path), f"{path}.capsule-bak")
+    sudo("tee", str(path), input=new, stdout=subprocess.DEVNULL)
+    sudo("systemctl", "restart", "docker")
+
+
 def cmd_setup(_: argparse.Namespace) -> None:
     """One-time host setup: packages, incus-admin group, storage pool and bridge."""
 
@@ -91,12 +182,9 @@ def cmd_setup(_: argparse.Namespace) -> None:
     step("Checking virtualisation")
     sudo("apt-get", "install", "-y", "cpu-checker")
     sudo("kvm-ok")
-    if shutil.which("docker"):
-        warn(
-            "Docker is installed on the host; it breaks VM networking. Remove it, or allow the bridge: "
-            "sudo iptables -I DOCKER-USER -i incusbr0 -j ACCEPT && "
-            "sudo iptables -I DOCKER-USER -o incusbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
-        )
+    if docker_installed():
+        step("Checking Docker")
+        fix_docker(sudo)
     step("Installing incus")
     sudo("apt-get", "install", "-y", "incus", "virtiofsd")
     sudo("usermod", "-aG", "incus-admin", getpass.getuser())
@@ -138,11 +226,18 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         ok("incus installed and reachable")
     else:
         no("cannot talk to incus", "capsule setup, then log out and in (incus-admin group)")
-    if shutil.which("docker"):
-        meh(
-            "Docker is installed on the host (it breaks VM networking)",
-            "remove it, or see `capsule setup` for the iptables rules",
-        )
+    if docker_installed():
+        version = docker_version()
+        problem = no_drop_problem()
+        if version and version < MIN_DOCKER_NO_DROP:
+            meh(
+                f"Docker {version[0]}.{version[1]} may cut VMs off the network (FORWARD policy DROP)",
+                "upgrade Docker to 28+ and run capsule setup, or set net.ipv4.conf.all.forwarding=1 in /etc/sysctl.d/",
+            )
+        elif problem:
+            meh(f"Docker will cut VMs off the network: {problem}", f"capsule setup, or {NO_DROP_HOW}")
+        else:
+            ok(f"Docker leaves VM traffic alone ({NO_DROP})")
     try:
         free = shutil.disk_usage("/var/lib/incus" if Path("/var/lib/incus").exists() else "/").free / 2**30
         if free >= 50:

@@ -85,7 +85,7 @@ flowchart LR
 
 - A Linux host with hardware virtualisation (`kvm-ok` passes; enable VT-x/AMD-V in the firmware). Supported hosts: Debian 13+ and Ubuntu 24.04+, and derivatives (Pop!_OS, Mint, ...), all through apt. Developed on Pop!_OS 24.04; the other hosts are untested. `capsule setup` and `capsule doctor` warn on anything else but do not refuse. `sudo` must be installed (Debian's installer skips it when you set a root password).
 - [uv](https://docs.astral.sh/uv/), which installs capsule and its one dependency (PyYAML) in an isolated environment. Python 3.9 or newer.
-- No Docker on the host: its iptables rules break VM networking. (Docker inside VMs is fine.)
+- Docker on the host is fine from Docker 28 on, once `capsule setup` has set `ip-forward-no-drop` (see below). Older Docker cuts the VMs off the network: upgrade it. Docker inside VMs always works.
 - A Tailscale account, with Tailscale on the host and on the devices you connect from. Optional: capsule works without it, VMs are then reachable only with `capsule <vm>` on the host.
 - About 40 GB of free disk per VM (the default; `disk:` changes it) and RAM for the VMs you run at once.
 - Your user's uid and gid become the VM user's, so files on mounts keep your ownership (virtiofs does not remap ids). Nothing to configure unless you want a different name.
@@ -99,7 +99,7 @@ uv tool install .                # puts `capsule` on your PATH; later: uv tool u
 
 Once published you will be able to install straight from git: `uv tool install git+<repository URL>`.
 
-**Set up the host (once).** `capsule setup` checks KVM, installs `incus` and `virtiofsd`, adds you to the `incus-admin` group, and creates the storage pool `default` and the bridge `incusbr0` (10.77.0.0/24). It uses sudo and is safe to re-run. Then **log out and in** so the group applies, and check that `incus list` works without sudo. If setup warns about Docker, remove Docker or apply the two iptables rules it prints.
+**Set up the host (once).** `capsule setup` checks KVM, installs `incus` and `virtiofsd`, adds you to the `incus-admin` group, and creates the storage pool `default` and the bridge `incusbr0` (10.77.0.0/24). It uses sudo and is safe to re-run. Then **log out and in** so the group applies, and check that `incus list` works without sudo. If Docker is installed, setup offers to add `"ip-forward-no-drop": true` to `/etc/docker/daemon.json` (keeping your other settings, with a backup in `daemon.json.capsule-bak`) and restart Docker. Without it Docker sets the iptables FORWARD policy to DROP, which cuts the VMs off. Restarting Docker stops running containers unless `live-restore` is on. Run non-interactively, setup only prints the fix.
 
 **Connect Tailscale (once, optional but recommended).** Without it, `capsule new` still creates VMs but does not put them on your tailnet.
 
@@ -374,7 +374,7 @@ Start with `capsule doctor`.
 | "cannot talk to incus" | You are not in the `incus-admin` group yet: log out and in after `capsule setup` |
 | `new` fails at "provisioning failed" | Read the log: `incus exec <name> -- cat /var/log/cloud-init-output.log`. Usually a package name or a curl-piped installer. Fix it in `src/capsule/cloudinit.py` (`user_data`), `capsule rm <name>` and retry |
 | A mise tool "could not be installed" | The name is not in mise's registry (`mise registry <name>`) or the download failed. Use a backend such as `github:owner/repo@latest`; the VM works without it |
-| VM has no network or no IPv4 in `ls` | Docker on the host sets the iptables FORWARD policy to DROP. Remove Docker from the host, or apply the iptables rules `capsule setup` prints |
+| VM has no network or no IPv4 in `ls` | Docker on the host sets the iptables FORWARD policy to DROP. Run `capsule setup` (it sets `ip-forward-no-drop` in `/etc/docker/daemon.json` and restarts Docker); `capsule doctor` checks it. Docker older than 28 lacks that option: upgrade it |
 | Mounted files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, the gid collides with a system group in the image (host ids below 1000, such as 20 (dialout); `capsule new` and `doctor` warn: set `user.uid` and `user.gid` to 1000), or the mount is missing. Compare `id` on the host with `capsule config acme` and `incus config device show acme` |
 | `ssh acme` fails | The VM is stopped or not on the tailnet. Start it, check `tailscale status` in the VM and the ACL `ssh` rule. Fallback that needs no Tailscale: `capsule acme` |
 | `new` warned "not on your tailnet" | No Tailscale key. Set `tailscale.key_file` or `$TS_AUTHKEY`, then run in the VM `tailscale up --ssh --advertise-tags=tag:cust-acme --auth-key=...` |
@@ -393,7 +393,7 @@ Designed for one person's own machine, not a multi-tenant system. What it does a
 
 Nothing is shared by default. Prefer one folder per customer (`mounts: [~/Code/acme]` under that VM) over mounting all of `~/Code`; add `:ro` for folders a VM should only read. To drop one mount from an existing VM: `incus config device remove acme <device>` (list them with `incus config device show acme`).
 
-**Other limitations.** RAM and disk are fixed per VM (full disks, no copy-on-write on the default `dir` pool). Docker on the host breaks VM networking. If the host sleeps or loses power, every VM is unreachable (handle sleep in your host's power settings; herdr sessions survive reconnects). capsule manages no secrets: the Tailscale key comes from a file or `$TS_AUTHKEY`, and you log in to Claude Code inside each VM.
+**Other limitations.** RAM and disk are fixed per VM (full disks, no copy-on-write on the default `dir` pool). With Docker on the host, `ip-forward-no-drop` leaves the FORWARD policy at ACCEPT, as on a host without Docker: the host routes between its interfaces (Docker still blocks unpublished container ports with its own rules). If the host sleeps or loses power, every VM is unreachable (handle sleep in your host's power settings; herdr sessions survive reconnects). capsule manages no secrets: the Tailscale key comes from a file or `$TS_AUTHKEY`, and you log in to Claude Code inside each VM.
 
 ## Updating and uninstalling
 
@@ -411,7 +411,7 @@ Early (0.1): unit-tested, not yet verified end to end on real hardware. If you t
 3. `capsule doctor`, then `capsule new pilot`. Likely failure points: cloud-init (a package or installer URL), the gid created with `bootcmd`, the dotbot run, a mise tool.
 4. From another device `ssh pilot`; run `claude` once to log in.
 
-It works when `ssh pilot` works from a second device; `docker run hello-world`, `mise --version`, `devcontainer --version`, `claude --version`, `herdr --version` and `omp --version` work inside; two VMs can both bind port 3000; and a mounted folder is visible and writable with the right ownership.
+It works when `ssh pilot` works from a second device; `docker run hello-world`, `mise --version`, `devcontainer --version`, `claude --version`, `herdr --version` and `omp --version` work inside; two VMs can both bind port 3000; and a mounted folder is visible and writable with the right ownership. With Docker on the host: after `capsule setup` and a reboot, VMs still get an IPv4 address and reach the internet, and `docker run --rm alpine ping -c1 1.1.1.1` works on the host.
 
 **Not yet verified:** `capsule setup` on Debian 13 and Ubuntu 24.04+ hosts (only their package names were checked: `incus`, `virtiofsd` and `cpu-checker` exist in their repositories), that `herdr machine add <vm>` (one window across all VMs, over Tailscale SSH) works, and that `incus list -f json` returns `snapshots` (the last-snapshot column). **Possible hardening:** pin or checksum the downloaded installers.
 
