@@ -61,6 +61,7 @@ mise:                              # installed globally in each VM (`mise use -g
 # dotfiles: ~/dotfiles/install     # your dotbot install script (args ok): its folder is mounted (live), the script runs
 # synced_folders:                  # shared with every VM
 #   - ~/Docs:/mnt/docs:ro
+# network_access: [host:5432]       # VMs reach the internet but not your network or this computer; list exceptions
 # tailscale: {{key_file: ~/.config/capsule/tailscale-key, tag: "tag:cust-{{name}}"}}   # or `tailscale: null`
 """
 

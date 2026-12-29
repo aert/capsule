@@ -31,7 +31,7 @@ $ capsule ssh            # opens a shell in it, in /capsule (this folder)
 
 When you juggle several customer projects on one machine, shared ports, shared tooling and shared credentials get messy, and an AI agent with a shell on your host can touch everything. Containers share a kernel, Docker-only setups hand out `docker.sock`, and Vagrant brings Ruby, plugins, a provider and prebuilt boxes to look after.
 
-capsule keeps Vagrant's workflow and drops the rest: a small YAML file in the project, KVM through Incus, and an ordinary cloud image provisioned on the spot. Each VM has its own kernel and network stack. Two projects can both run a dev server on port 3000. The VMs are not firewalled from each other: see [Security model](#security-model-and-limitations).
+capsule keeps Vagrant's workflow and drops the rest: a small YAML file in the project, KVM through Incus, and an ordinary cloud image provisioned on the spot. Each VM has its own kernel and network stack. Two projects can both run a dev server on port 3000. VMs of different projects cannot reach each other.
 
 ## Features
 
@@ -40,6 +40,7 @@ capsule keeps Vagrant's workflow and drops the rest: a small YAML file in the pr
 - **Nothing else in your project:** there is no `.vagrant/` equivalent. Incus remembers which VM belongs to which folder.
 - **Your own preferences stay yours:** dotfiles, tools, user and Tailscale live in a personal config that applies to every VM.
 - **A Capsulefile cannot quietly reach out:** a folder outside the project or a new port has to be approved by you first.
+- **Isolated by default:** a project's VMs reach each other and the internet, but not other projects, your computer or your local network, unless you list an exception.
 - **Several machines** per project (`machines:`), and a separate VM per git worktree.
 - **A safety net:** snapshots, `rebuild` that keeps the old VM, and `doctor`, which prints the fix for every problem.
 
@@ -118,7 +119,7 @@ sequenceDiagram
     Note over C,TS: capsule up now joins each VM as tag:cust-NAME
 ```
 
-1. **ACL.** `capsule acl` prints a policy fragment for your existing VMs and the current project. Merge it into your tailnet policy by hand; never paste it over your policy. It lets your own devices reach every VM (`acls`), lets members log in to them with Tailscale SSH as the VM user (`ssh`; OpenSSH is disabled in the VMs), lets you apply each `tag:cust-<name>` (`tagOwners`, not needed with an OAuth client allowed to apply `tag:cust-*`), and gives no rule that lets a `tag:cust-*` node reach anything, so VMs cannot reach each other or your devices *over Tailscale* (the host's own network is another matter: see [Security model](#security-model-and-limitations)). Add `tcp:<port>` destinations if you restrict ports, and run `capsule acl` again when you add VMs. capsule only prints the policy: pushing it would need an API token and overwrite your whole policy.
+1. **ACL.** `capsule acl` prints a policy fragment for your existing VMs and the current project. Merge it into your tailnet policy by hand; never paste it over your policy. It lets your own devices reach every VM (`acls`), lets members log in to them with Tailscale SSH as the VM user (`ssh`; OpenSSH is disabled in the VMs), lets you apply each `tag:cust-<name>` (`tagOwners`, not needed with an OAuth client allowed to apply `tag:cust-*`), and gives no rule that lets a `tag:cust-*` node reach anything, so VMs cannot reach each other or your devices *over Tailscale* (each project's own network blocks the local route: see [What a VM can reach](#what-a-vm-can-reach)). Add `tcp:<port>` destinations if you restrict ports, and run `capsule acl` again when you add VMs. capsule only prints the policy: pushing it would need an API token and overwrite your whole policy.
 2. **Key.** Each VM joins with its own tag, so use an **OAuth client** allowed to apply `tag:cust-*` (a plain auth key can only apply the tags it was created with). Save its secret to `~/.config/capsule/tailscale-key` (mode 600) or export `$TS_AUTHKEY`.
 
 **Optional: tab completion.** Add `eval "$(capsule completion)"` to `~/.bashrc`, or to `~/.zshrc` after `compinit` (`capsule completion zsh` forces the shell).
@@ -243,6 +244,28 @@ Servers in the VM must listen on `0.0.0.0`, not `127.0.0.1`.
 
 Forwards listen on `127.0.0.1` unless you give an address, and use systemd user sockets. They need no root, so host ports below 1024 do not work. They last as long as your login session: after a reboot or a full logout, `capsule up` opens them again. A port that is already in use only gives a warning.
 
+#### What a VM can reach
+
+Each project gets its own network, with firewall rules on it:
+
+| From a VM to | |
+|---|---|
+| The internet (public IPv4 addresses) | yes |
+| Other machines of the same project | yes; by name too, for example `acme-db` |
+| VMs of other projects | no |
+| Your computer, your local network, other private addresses, your tailnet through your computer | no, except DNS, DHCP and ping to the VM's gateway |
+
+Your computer can always connect to a VM; other devices only through Tailscale or a forwarded port. If VMs need something private, list it in your **personal** config, then `capsule reload`:
+
+```yaml
+network_access:
+  - 192.168.1.20          # a NAS, all ports
+  - 10.0.0.0/24:443       # one port of a range
+  - host:5432             # this computer; the service must listen on all addresses
+```
+
+An exception applies to all your VMs. In the VM, this computer is the default gateway (`ip route`). A Capsulefile cannot add exceptions.
+
 ### Snapshots and rebuilds
 
 ```bash
@@ -337,13 +360,14 @@ flowchart LR
 | `run` | `[]` | Shell commands run as the VM user, last, each time the VM is provisioned |
 | `shell` | login shell | What `capsule ssh` runs, for example `herdr`. If it is missing in the VM, bash opens instead |
 | `machines` | one, `default` | Capsulefile only: machine names mapped to their own settings |
+| `network_access` | none | **Personal config only.** Private addresses VMs may reach: `address[/bits][:port]` or `host[:port]` |
 | `user` | you (`name:uid:gid`) | **Personal config only.** `dev`, `dev:1500` and `dev:1500:1500` also work |
 | `dotfiles` | none | **Personal config only.** Host path of your dotbot install script |
 | `tailscale` | `key_file` + `tag` | **Personal config only**, except that a Capsulefile may say `tailscale: null`. `{name}` in the tag is the VM name |
 
 **Rules that keep it predictable**
 
-- **Layers:** `user` and `tailscale` merge key by key. `packages`, `mise`, `run`, `synced_folders` and `forwarded_ports` add up; a later layer replaces an earlier entry for the same mise tool, VM path or host port. Everything else is replaced.
+- **Layers:** `user` and `tailscale` merge key by key. `packages`, `mise`, `run`, `synced_folders`, `forwarded_ports` and `network_access` add up; a later layer replaces an earlier entry for the same mise tool, VM path or host port. Everything else is replaced.
 - **Typos are errors:** `cpuu: 2` fails with "did you mean cpu?".
 - **Paths:** `~` and `$VARS` in host paths mean your host; in a VM path, `~` is the VM user's home.
 - **When changes apply:** `reload` for size, disk, folders and ports; `provision` for packages, tools, dotfiles and `run`; `rebuild` for `box` and `user`. A disk can only grow.
@@ -395,6 +419,7 @@ Start with `capsule doctor`.
 | `localhost:3000` refuses the connection | The server must listen on `0.0.0.0` in the VM. After a logout or reboot, run `capsule up` again. `capsule port` lists the forwards |
 | `up` offers no link after moving a project | It only asks in a terminal, and when the old folder is gone and has the same name or parent folder |
 | "cannot reach the internet" | The VM is up but cut off, usually by a firewall policy Docker set. Run `capsule setup`, then `capsule destroy` and `capsule up` |
+| A VM cannot reach a NAS, a database on your computer or another VM | VMs are isolated. Add it to `network_access` in your personal config and `capsule reload` |
 | A mise tool "could not be installed" | The name is not in mise's registry (`mise registry <name>`) or the download failed. Use a backend such as `github:owner/repo@latest`; the VM works without it |
 | VM has no network or no IPv4 in `status` | Docker on the host sets the iptables FORWARD policy to DROP. Run `capsule setup` (it sets `ip-forward-no-drop` in `/etc/docker/daemon.json` and restarts Docker); `capsule doctor` checks it. Docker older than 28 lacks that option: upgrade it |
 | Synced files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, or the gid collides with a system group in the image (host ids below 1000). Set `user` to `name:1000:1000` in your config and `capsule rebuild` |
@@ -410,11 +435,11 @@ Designed for one person's own machine, not a multi-tenant system. What it does a
 |---|---|
 | Ports and services: each VM has its own network stack | **A synced folder is writable from the VM** (unless `:ro`), including the project, its Capsulefile and your dotbot folder. Code in it that you run on the host, such as git hooks, build scripts or dotfiles, runs with your rights. Snapshots do not protect it, so use git |
 | Kernel and processes: VMs, not containers | **Claude Code credentials live inside each VM.** Compromise of a VM exposes its login |
-| Over Tailscale, VMs cannot reach each other or your devices, if the ACL is applied as `capsule acl` prints it | **On the Incus bridge, VMs can reach each other**, also across projects, and services on the host that listen on all addresses (such as sshd), and your local network. Protect those with passwords or a firewall |
-| | The host's root user can read all VM disks and memory (acceptable on your own machine) |
+| Over Tailscale, VMs cannot reach each other or your devices, if the ACL is applied as `capsule acl` prints it | Machines of one project can reach each other, and every VM can reach the internet |
+| Local network: a VM cannot reach other projects, your computer or your local network (see [What a VM can reach](#what-a-vm-can-reach)) | The host's root user can read all VM disks and memory (acceptable on your own machine) |
 | | Installers for mise, Claude Code and Tailscale are curl-piped, and mise tools are downloaded from their upstream releases, without a checksum |
 
-**Approvals.** capsule asks before a Capsulefile gets a folder outside the project or a port (see [Synced folders](#synced-folders)), checked on `up` from stopped, `reload` and `rebuild`. The check does not run if you start a VM with `incus start` or Incus restarts it after a reboot: if the source of a synced *subfolder* was replaced by a link in the meantime, Incus follows it. Sharing only `.` avoids this. A Capsulefile cannot set `user`, `dotfiles` or a Tailscale key. Its `run:` commands execute in the VM, never on the host.
+**Approvals.** capsule asks before a Capsulefile gets a folder outside the project or a port (see [Synced folders](#synced-folders)), checked on `up` from stopped, `reload` and `rebuild`. The check does not run if you start a VM with `incus start` or Incus restarts it after a reboot: if the source of a synced *subfolder* was replaced by a link in the meantime, Incus follows it. Sharing only `.` avoids this. A Capsulefile cannot set `user`, `dotfiles`, `network_access` or a Tailscale key. Its `run:` commands execute in the VM, never on the host.
 
 **Other limitations.** RAM and disk are fixed per VM (full disks, no copy-on-write on the default `dir` pool). With Docker on the host, `ip-forward-no-drop` leaves the FORWARD policy at ACCEPT, as on a host without Docker: the host routes between its interfaces (Docker still blocks unpublished container ports with its own rules). If the host sleeps or loses power, every VM is unreachable (handle sleep in your host's power settings; sessions survive reconnects). capsule manages no secrets: the Tailscale key comes from a file or `$TS_AUTHKEY`, and you log in to Claude Code inside each VM.
 
@@ -427,7 +452,7 @@ Designed for one person's own machine, not a multi-tenant system. What it does a
 
 ## Project status
 
-Early (0.2). Tried end to end with real VMs on Pop!_OS 24.04, Incus 6.0 and Docker 29: `setup`, provisioning with the starter tools and a dotfiles folder, synced folders and their ownership, the approval question, `ssh`, `forwarded_ports`, `reload` with a new size and disk, `snapshot`, `suspend`, `rebuild`, several machines, and moving a project. **Not verified:** Tailscale, other hosts, and a real dotbot repository. The path to check a host:
+Early (0.2). Tried end to end with real VMs on Pop!_OS 24.04, Incus 6.0 and Docker 29: `setup`, provisioning with the starter tools and a dotfiles folder, synced folders and their ownership, the approval question, `ssh`, `forwarded_ports`, `reload` with a new size and disk, `snapshot`, `suspend`, `rebuild`, several machines, moving a project, and the isolation between projects. **Not verified:** Tailscale, other hosts, and a real dotbot repository. The path to check a host:
 
 1. Install, `capsule setup`, log out and in, `capsule doctor`.
 2. In an empty folder: `capsule init`, uncomment `forwarded_ports`, `capsule up`. Likely failure points: cloud-init (a package or installer URL), the gid created with `bootcmd`, the dotbot run, a mise tool.

@@ -36,6 +36,34 @@ def start(v):
 
 
 cmd, rest = args[0], args[1:]
+netdb = state / "networks.json"
+nets = json.loads(netdb.read_text()) if netdb.exists() else {}
+if cmd == "network":
+    action, *rest = rest
+    if action == "acl":
+        action, name = rest[0], rest[1]
+        file = state / f"acl-{name}"
+        if action == "show" and not file.exists():
+            sys.exit(1)
+        if action == "create":
+            file.touch()
+        if action == "edit":
+            file.write_text(sys.stdin.read())
+        if action == "delete":
+            file.unlink()
+    elif action == "list":
+        users = lambda n: [v["name"] for v in vms.values() if v["devices"].get("eth0", {}).get("network") == n]
+        print(json.dumps([{"name": n, "config": c, "used_by": users(n)} for n, c in nets.items()]))
+    elif action == "create":
+        nets[rest[0]] = {**pairs(rest[1:]), "ipv4.address": "10.9.8.1/24"}
+    elif action == "set":
+        nets[rest[0]].update(pairs(rest[1:]))
+    elif action == "get":
+        print(nets[rest[0]][rest[1]])
+    elif action == "delete":
+        del nets[rest[0]]
+    netdb.write_text(json.dumps(nets))
+    sys.exit()
 if cmd == "list":
     print(json.dumps(list(vms.values())) if "json" in rest else "")
 elif cmd == "info":
@@ -161,6 +189,14 @@ class FakeIncus:
     def vms(self) -> dict:
         file = self.dir / "vms.json"
         return json.loads(file.read_text()) if file.exists() else {}
+
+    @property
+    def networks(self) -> dict:
+        file = self.dir / "networks.json"
+        return json.loads(file.read_text()) if file.exists() else {}
+
+    def network_of(self, name: str) -> str:
+        return self.vms[name]["devices"]["eth0"]["network"]
 
     def edit(self, name: str, **changes) -> None:
         vms = self.vms

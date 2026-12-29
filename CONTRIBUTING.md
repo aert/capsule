@@ -27,6 +27,7 @@ flowchart TD
     mach["machine<br/>a machine and its VM"]
     prov["provision<br/>inside a running VM"]
     ports["ports<br/>forwarding"]
+    net["network<br/>isolation"]
     proj["project<br/>find the Capsulefile"]
     scaf["scaffold<br/>files we write"]
     ci["cloudinit<br/>user-data generation"]
@@ -40,6 +41,7 @@ flowchart TD
     cmds --> scaf
     mach --> prov
     mach --> ports
+    mach --> net
     mach --> proj
     mach --> ci
     mach --> inc
@@ -47,6 +49,7 @@ flowchart TD
     prov --> conf
     proj --> conf
     ports --> leaf
+    net --> inc
     scaf --> leaf
     inc --> leaf
     conf --> leaf
@@ -66,6 +69,7 @@ flowchart TD
 | `incus` | `incus()` subprocess wrapper, `instances`, `vm_ip`, `as_user`, ... | runs `incus` |
 | `cloudinit` | `user_data(settings)`: the cloud-config of the first boot | no |
 | `ports` | Forwards as systemd user sockets | runs `systemd-run`, `systemctl --user` |
+| `network` | One Incus network per project and its firewall rules | runs `incus`, `ip` |
 | `provision` | `provision()`: the repeatable part, plus first-boot checks | runs `incus`, reads key files |
 | `machine` | `Machine` (up, halt, reload, rebuild, ...), host access approval, `target()` / `targets()` | runs `incus` |
 | `commands/*` | One function per subcommand, `cmd_<name>(args)` | via the modules above |
@@ -218,7 +222,7 @@ Short records of the decisions that shape the code. If you want to change one, o
 
 ### ADR 18: A Capsulefile is not trusted with the host
 **Context.** The Capsulefile is in a folder the VM can write to, and agents run in the VM. An edited Capsulefile could ask for `~:/host` and get it on the next `reload`.
-**Decision.** `user`, `dotfiles` and `tailscale` (which name host files) are refused in a Capsulefile. Folders whose real path is outside the project, and all forwarded ports, are listed and need a yes, or `--yes`. What was agreed is stored on the VM (`user.capsule.approved`), out of the VM's reach. The same entries in the personal config need no approval.
+**Decision.** `user`, `dotfiles`, `tailscale` (which name host files) and `network_access` are refused in a Capsulefile. Folders whose real path is outside the project, and all forwarded ports, are listed and need a yes, or `--yes`. What was agreed is stored on the VM (`user.capsule.approved`), out of the VM's reach. The same entries in the personal config need no approval.
 **Consequences.** One question on the first `up` of a project that forwards ports. `up` on a stopped VM applies the config, as `reload` does, so the check always runs before capsule starts a VM. A plain `incus start`, or Incus restarting VMs after a reboot, skips it (see the README's security section).
 
 ### ADR 19: Provisioning is repeatable
@@ -230,6 +234,11 @@ Short records of the decisions that shape the code. If you want to change one, o
 **Context.** Incus proxy devices support only NAT mode for VMs. That needs a fixed address on Incus 6.0 and does not cover the host's `127.0.0.1`. The 0.1 `open --forward` used a non-NAT proxy, which Incus refuses for a VM.
 **Decision.** One transient unit per port, `capsule_<vm>_<port>`, made with `systemd-run --user` and `systemd-socket-proxyd`. `up` and `reload` recreate them; `halt` and `destroy` stop them.
 **Consequences.** No root and no LAN exposure by default. A taken port fails when the unit is created, so it can be reported. Host ports below 1024 do not work, and forwards end with the login session.
+
+### ADR 21: One firewalled network per project
+**Context.** On the shared bridge `incusbr0` a VM could reach every other VM, services on the host and the local network, although the README said otherwise. The Tailscale policy does not cover that path. Agents run in the VMs.
+**Decision.** Each project gets a bridge, `cap-<hash of its folder>`, and an Incus network ACL of the same name: out to public IPv4 addresses and the personal `network_access` entries, in from the host only. `Machine.connect` applies both on creation and on `reload`, so older VMs move over; networks no VM uses are deleted. A bridge per project is needed because Incus 6.0 filters only at the edge of a bridge. Private ranges are left out of the allowed ones, not rejected, because Incus applies reject rules before allow rules, which would defeat the exceptions.
+**Consequences.** No sudo: `incus-admin` may manage networks. DNS, DHCP and ping to the gateway cannot be blocked. The host's public addresses are read when the rules are written, so they are only refreshed by `reload`. IPv6 is off on these networks. With ufw enabled, the user must allow the `cap+` interfaces. Exceptions apply to all VMs.
 
 ## Development process
 

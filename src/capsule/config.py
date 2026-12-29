@@ -123,6 +123,19 @@ def parse_port(p: object, personal: bool, where: str) -> Port:
     return {"host_ip": str(address), "host": int(host), "guest": int(guest), "personal": personal}
 
 
+def check_access(entry: object) -> str:
+    """One `network_access` entry: `address[/bits][:port]` or `host[:port]`."""
+    address, _, port = str(entry).partition(":")
+    try:
+        if address != "host":
+            address = str(ipaddress.IPv4Network(address))
+        if ":" in str(entry) and not (re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535):
+            raise ValueError
+    except ValueError:
+        die(f"network_access: '{entry}' is not valid", "use for example 192.168.1.20, 192.168.1.0/24:443 or host:5432")
+    return f"{address}:{port}" if port else address
+
+
 def layer(d: object, where: str, base: Path | None = None) -> dict[str, Any]:
     """One config layer: accept aliases and shorthands, reject typos. `base` is set for Capsulefile layers."""
     if d is None:
@@ -264,6 +277,7 @@ def resolve(*layers: dict[str, Any], user_name: str | None = None) -> Settings:
     if isinstance(c["cpu"], bool) or not isinstance(c["cpu"], int) or c["cpu"] < 1:
         die(f"invalid cpu {c['cpu']!r}", "use a whole number, for example 4")
     c["memory"], c["disk"] = size(c["memory"], "memory"), size(c["disk"], "disk")
+    c["network_access"] = [check_access(x) for x in c["network_access"]]
     if c["shell"] is not None and (not isinstance(c["shell"], str) or not c["shell"].strip()):
         die(f"invalid shell {c['shell']!r}", "use a command, for example herdr, or null for a login shell")
     for k in ("packages", "mise", "run"):

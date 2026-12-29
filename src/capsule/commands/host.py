@@ -143,7 +143,9 @@ def lift_forward_drop(sudo) -> None:
         return
     how = "sudo iptables -P FORWARD ACCEPT, or reboot"
     if ufw_enabled():  # then the policy may be the user's own choice
-        warn("the firewall drops forwarded traffic, which cuts VMs off: sudo ufw route allow in on incusbr0")
+        warn(
+            "the firewall drops forwarded traffic, which cuts VMs off: sudo ufw route allow in on cap+ && sudo ufw allow in on cap+"
+        )
     elif not sys.stdin.isatty() or not confirm(
         "The firewall still drops forwarded traffic from before, which cuts the VMs off. Accept it now (a reboot does the same)?",
         default=True,
@@ -396,7 +398,7 @@ def cmd_acl(_: argparse.Namespace) -> None:
     print(
         "// Tailscale policy fragment for your VMs. Merge into your tailnet policy; do not paste over it.\n"
         "// Your devices reach every VM; no rule lets a tag:cust-* node reach anything over Tailscale.\n"
-        "// (On this computer VMs can still reach each other: see the README.) With an OAuth client allowed to apply tag:cust-*, you\n"
+        "// With an OAuth client allowed to apply tag:cust-*, you\n"
         '// can skip tagOwners. Add "tcp:<port>" destinations if you restrict ports.'
     )
     print(json.dumps(policy, indent=2))

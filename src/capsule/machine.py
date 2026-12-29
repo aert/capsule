@@ -24,6 +24,7 @@ from capsule.cloudinit import user_data
 from capsule.defaults import CAPSULEFILE, DEFAULT_MACHINE
 from capsule.errors import CapsuleError, die
 from capsule.incus import incus, instances, runs_vms, vm_ip, wait_agent
+from capsule.network import ensure_network, remove_unused
 from capsule.ports import close_ports, describe, open_ports
 from capsule.project import Project, find_project, load_project
 from capsule.provision import (
@@ -150,6 +151,7 @@ class Machine:
             "config": {k: str(v) for k, v in config.items()},
             "devices": {},
         }
+        self.connect(c)
         self.sync_folders(c)
 
     def apply(self, c: Settings) -> None:
@@ -161,7 +163,19 @@ class Machine:
             incus("config", "device", "set", self.vm, "root", f"size={want}")
         elif have and to_mib(want) < to_mib(have):
             warn(f"a disk cannot shrink: {self.vm} keeps {have} (`capsule rebuild` starts over with {want})")
+        self.connect(c)
         self.sync_folders(c)
+
+    def connect(self, c: Settings) -> None:
+        """Put the stopped VM on its project's own network, whose firewall rules follow the config."""
+        network = ensure_network(self.project.root, c["network_access"])
+        nic = (self.info.get("devices") or {}).get("eth0")  # unset: still the shared one of the default profile
+        if nic and nic.get("network") == network:
+            return
+        if nic:
+            incus("config", "device", "remove", self.vm, "eth0", capture=True)
+        incus("config", "device", "add", self.vm, "eth0", "nic", "name=eth0", f"network={network}", capture=True)
+        remove_unused()
 
     def sync_folders(self, c: Settings) -> None:
         want = {device_name(m): m for m in c["synced_folders"]}
@@ -327,6 +341,7 @@ class Machine:
     def destroy(self) -> None:
         close_ports(self.vm)
         incus("delete", "--force", self.vm)
+        remove_unused()
         self.info = None
 
     def rebuild(self, yes: bool = False) -> None:

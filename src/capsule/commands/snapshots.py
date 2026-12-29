@@ -7,7 +7,7 @@ import argparse
 from capsule.errors import die
 from capsule.incus import incus, wait_agent
 from capsule.machine import KEY, Machine, stamp, target
-from capsule.ui import confirm
+from capsule.ui import confirm, warn
 
 
 def pick(a: argparse.Namespace) -> tuple[Machine, str]:
@@ -51,6 +51,10 @@ def cmd_restore(a: argparse.Namespace) -> None:
     incus("snapshot", "restore", m.vm, name)
     for k, v in keys.items():
         incus("config", *(["set", m.vm, f"{KEY}{k}={v}"] if v else ["unset", m.vm, KEY + k]))
+    nic = ((m.info.get("devices") or {}).get("eth0") or {}).get("network")
+    m.refresh()
+    if ((m.info.get("devices") or {}).get("eth0") or {}).get("network") != nic:
+        warn("this snapshot was taken on another network: run `capsule reload` to isolate the VM again")
     if m.state == "running":  # Incus restarts it
         wait_agent(m.vm)
     print(f"{m.vm}: restored '{name}'. If the Capsulefile changed since then: capsule reload")

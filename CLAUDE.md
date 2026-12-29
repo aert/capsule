@@ -17,9 +17,9 @@ uv build                                  # wheel + sdist into dist/
 ```
 
 ## Layout (`src/capsule/`)
-`errors` `paths` `defaults` `units` `ui` `typedefs` (leaf modules) -> `config` (load/validate/`resolve(*layers)`) -> `project` (find the Capsulefile), `incus` (CLI wrapper), `ports` (systemd user sockets), `cloudinit` (first boot), `scaffold` (generated files) -> `provision` (repeatable, in a running VM) -> `machine` (`Machine`, `target`, `targets`, host access approval) -> `commands/{lifecycle,access,info,snapshots,host,completion}.py` (one `cmd_<name>(args)` per subcommand) -> `cli` (HELP, parser, `run`, `main`). Lower layers never import higher ones. Diagrams and the per-module table are in CONTRIBUTING.md.
+`errors` `paths` `defaults` `units` `ui` `typedefs` (leaf modules) -> `config` (load/validate/`resolve(*layers)`) -> `project` (find the Capsulefile), `incus` (CLI wrapper), `ports` (systemd user sockets), `network` (isolation), `cloudinit` (first boot), `scaffold` (generated files) -> `provision` (repeatable, in a running VM) -> `machine` (`Machine`, `target`, `targets`, host access approval) -> `commands/{lifecycle,access,info,snapshots,host,completion}.py` (one `cmd_<name>(args)` per subcommand) -> `cli` (HELP, parser, `run`, `main`). Lower layers never import higher ones. Diagrams and the per-module table are in CONTRIBUTING.md.
 
-Tests: `tests/test_{config,cloudinit,units,cli,machine}.py`; fixtures `cfg` (scratch personal config), `project`, `fake_incus` (stateful), `capsule(...)` and `answer(...)` in `conftest.py`.
+Tests: `tests/test_{config,cloudinit,units,cli,machine,network}.py`; fixtures `cfg` (scratch personal config), `project`, `fake_incus` (stateful), `capsule(...)` and `answer(...)` in `conftest.py`.
 
 ## Rules of the road
 - **Errors:** `die(message, hint)` raises `CapsuleError`; only `cli.main()` prints it and exits 1. Never call `sys.exit` elsewhere. The hint should carry the fix.
@@ -27,6 +27,7 @@ Tests: `tests/test_{config,cloudinit,units,cli,machine}.py`; fixtures `cfg` (scr
 - **One source of truth:** a machine's settings come only from `Project.settings(machine)` (which calls `config.resolve`).
 - **State lives in Incus only:** `user.capsule.*` keys on the VM, never a file in the project (ADR 17).
 - **The Capsulefile is untrusted:** the VM can edit it. Anything it can open on the host goes through `machine.host_access()` and approval; settings naming host files are in `defaults.PERSONAL` (ADR 18).
+- **VMs are isolated:** one network and ACL per project (ADR 21). Exceptions only come from the personal `network_access`.
 - **Config format:** `version:` in both files (missing = 2); `config.check_version` + `MIGRATIONS`. Prefer adding optional settings; a breaking change needs `CONFIG_VERSION` bumped and a migration (see CONTRIBUTING.md).
 - **Config path:** always `paths.config_path()` (reads `$CAPSULE_CONFIG` each call), never a module-level constant.
 - **Prompts** only when `sys.stdin.isatty()`; scripts must not hang. Output via `ui.step/warn/confirm/ask`.

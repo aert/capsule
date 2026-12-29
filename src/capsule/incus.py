@@ -13,8 +13,10 @@ import yaml
 from capsule.errors import die
 
 
-def incus(*args: object, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
-    r = subprocess.run(["incus", *map(str, args)], text=True, capture_output=capture)
+def incus(
+    *args: object, check: bool = True, capture: bool = False, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    r = subprocess.run(["incus", *map(str, args)], text=True, capture_output=capture, input=stdin)
     if check and r.returncode != 0:
         die(f"'incus {args[0]}' failed" + (f": {r.stderr.strip()}" if capture else ""))
     return r

@@ -24,6 +24,7 @@ DEFAULTS = {
     },  # your host user: virtiofs does not remap ids
     "synced_folders": [],  # `capsule init` writes ".:/capsule"
     "forwarded_ports": [],  # host:guest, on the host's localhost
+    "network_access": [],  # private addresses VMs may reach: 192.168.1.20, 10.0.0.0/24:443, host:5432
     # Path of your dotbot install script on the host (arguments allowed). Its folder is found from the script's
     # location, mounted into the VM (kept, so host changes show up live) and the script runs there. null = none.
     "dotfiles": None,
@@ -38,12 +39,12 @@ DEFAULTS = {
 }
 
 
-ADDITIVE = ("synced_folders", "forwarded_ports", "packages", "mise", "run")
+ADDITIVE = ("synced_folders", "forwarded_ports", "network_access", "packages", "mise", "run")
 
 
 # Settings a Capsulefile may not contain. They describe you or reach into your home, and an agent in the VM can edit
 # the Capsulefile through the synced folder (ADR 18).
-PERSONAL = ("user", "dotfiles", "tailscale")
+PERSONAL = ("user", "dotfiles", "tailscale", "network_access")
 
 
 SIZES = {"small": (2, "4GiB"), "medium": (4, "8GiB"), "large": (8, "16GiB")}
