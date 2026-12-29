@@ -8,10 +8,23 @@ from typing import Any, TypedDict
 Settings = dict[str, Any]
 
 
-class Mount(TypedDict, total=False):
-    """One host folder shared into a VM. `optional` marks the automatic dotfiles mount, which is skipped if missing."""
+class Folder(TypedDict, total=False):
+    """One host folder shared into a VM.
+
+    `personal` marks folders that come from your own config.yml rather than the project's Capsulefile;
+    `optional` marks the automatic dotfiles folder, which is skipped if missing."""
 
     source: str
     path: str
     readonly: bool
+    personal: bool
     optional: bool
+
+
+class Port(TypedDict):
+    """One port forwarded from the host to a VM."""
+
+    host_ip: str
+    host: int
+    guest: int
+    personal: bool

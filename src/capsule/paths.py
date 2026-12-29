@@ -12,6 +12,11 @@ def xdg_config() -> Path:
 
 
 def config_path() -> Path:
-    """The config file: `$CAPSULE_CONFIG`, else `$XDG_CONFIG_HOME/capsule.yml`. Read on every call, so tests can change it."""
+    """Your personal config: `$CAPSULE_CONFIG`, else `$XDG_CONFIG_HOME/capsule/config.yml`. Read on every call, so tests can change it."""
     override = os.environ.get("CAPSULE_CONFIG")
-    return Path(override).expanduser() if override else xdg_config() / "capsule.yml"
+    return Path(override).expanduser() if override else xdg_config() / "capsule" / "config.yml"
+
+
+def legacy_config_path() -> Path:
+    """Where capsule 0.1 kept its single config file. Never read, only mentioned."""
+    return xdg_config() / "capsule.yml"

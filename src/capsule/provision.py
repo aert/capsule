@@ -1,4 +1,4 @@
-"""Creating a VM end to end: validation, `incus init`, boot, tools, dotfiles, mise, Tailscale."""
+"""What happens inside a running VM: waiting for cloud-init, then packages, dotfiles, mise, `run:` and Tailscale."""
 
 from __future__ import annotations
 
@@ -6,22 +6,17 @@ import os
 import re
 import shlex
 import shutil
-import sys
 import tempfile
 import time
-from pathlib import Path
 from typing import Any
 
-from capsule.cloudinit import user_data
-from capsule.config import config_vms, covered_by, host_path, resolve
-from capsule.defaults import COMMANDS, NAME_RE, RESERVE_MIB, SIZES
-from capsule.errors import CapsuleError, die
-from capsule.incus import as_user, exists, incus, instances, wait_agent
-from capsule.paths import config_path
-from capsule.register import add_to_config
+from capsule.config import host_path
+from capsule.defaults import RESERVE_MIB
+from capsule.errors import die
+from capsule.incus import as_user, in_folder, incus, instances
 from capsule.typedefs import Settings
-from capsule.ui import TTY, bold, confirm, green, step, warn
-from capsule.units import host_mem_mib, size, to_mib
+from capsule.ui import TTY, step, warn
+from capsule.units import host_mem_mib, to_mib
 
 
 def wait_provision(vm: str) -> None:
@@ -43,7 +38,10 @@ def wait_provision(vm: str) -> None:
         if TTY:
             print("\r\033[K", end="")
         if status.startswith("error"):
-            die(f"provisioning failed in {vm}", f"read the log: incus exec {vm} -- cat /var/log/cloud-init-output.log")
+            die(
+                f"provisioning failed in {vm}",
+                f"read the log: incus exec {vm} -- cat /var/log/cloud-init-output.log; then: capsule destroy {vm}, capsule up",
+            )
         if status.startswith(("done", "degraded")):
             if status.startswith("degraded"):
                 warn(f"provisioning in {vm} finished with recoverable errors; see /var/log/cloud-init-output.log")
@@ -60,6 +58,20 @@ def wait_provision(vm: str) -> None:
     die(
         f"provisioning of {vm} is taking over 30 minutes",
         f"check: incus exec {vm} -- tail -f /var/log/cloud-init-output.log",
+    )
+
+
+def check_internet(vm: str) -> None:
+    """Fail in seconds, not after cloud-init has tried hundreds of downloads."""
+    probe = "timeout 4 bash -c '</dev/tcp/deb.debian.org/80' 2>/dev/null"
+    for _ in range(8):  # the network can come up a little after the agent
+        if incus("exec", vm, "--", "sh", "-c", probe, check=False, capture=True).returncode == 0:
+            return
+        time.sleep(2)
+    die(
+        f"{vm} cannot reach the internet, so nothing can be installed in it",
+        f"if this computer is online, a firewall (often Docker's) blocks VMs: run `capsule setup`. "
+        f"Then: capsule destroy {vm}, capsule up",
     )
 
 
@@ -96,184 +108,66 @@ def tailscale_key(c: Settings) -> str:
     return os.environ.get("TS_AUTHKEY") or (kf.read_text().strip() if kf.is_file() else "")
 
 
-def create(name: str, over: dict[str, Any] | None = None) -> None:
-    if not NAME_RE.fullmatch(name):
-        die(f"invalid VM name '{name}'", "use lowercase letters, digits and dashes (for example: acme-web)")
-    if name in COMMANDS or name == "sh":
-        die(f"'{name}' is a capsule command, so `capsule {name}` could never open that VM", "pick another name")
-    if exists(name):
-        die(f"{name} already exists", f"open it: capsule {name}")
-    c = resolve(name)
-    over = dict(over or {})
-    if over.get("size"):
-        c["cpu"], c["memory"] = SIZES[over.pop("size")]
-    if "mounts" in over:  # the guided flow may drop some (or all) configured mounts
-        c["mounts"] = [m for m in over.pop("mounts") if not m.get("optional")]
-        if c["dotfiles"]:  # the dotbot folder must stay mounted whatever else was dropped
-            dm = {"source": c["dotfiles"]["source"], "path": c["dotfiles"]["path"], "readonly": False}
-            if not covered_by(dm, c["mounts"]):
-                c["mounts"].append(dict(dm, optional=True))
-    c.update({k: v for k, v in over.items() if v})
-    c["cpu"], c["memory"], c["disk"] = int(c["cpu"]), size(c["memory"], "memory"), size(c["disk"], "disk")
-    for m in list(c["mounts"]):
-        if Path(m["source"]).is_dir():
-            continue
-        if not m.get("optional"):
-            die(
-                f"mount source {m['source']} does not exist on this machine",
-                f"create it, or change 'mounts' in {config_path()}",
-            )
+def check_ids(vm: str, c: Settings) -> None:
+    """After the first boot: files on synced folders only look right if the VM user got the ids we asked for."""
+    u = c["user"]
+    if incus("exec", vm, "--", "id", "-u", u["name"], capture=True).stdout.strip() != str(u["uid"]):
+        die(f"user {u['name']} did not get uid {u['uid']} (the image may ship its own user with that uid)")
+    got = incus("exec", vm, "--", "id", "-g", u["name"], capture=True).stdout.strip()
+    if got != str(u["gid"]):
         warn(
-            f"dotfiles folder {m['source']} does not exist: no dotfiles for {name} (set 'dotfiles' in {config_path()})"
+            f"user {u['name']} got gid {got} instead of {u['gid']} (that gid is probably used by a system group in the "
+            "image): files in synced folders will show the wrong group. Set user.gid to a free number, such as 1000, "
+            "in your config."
         )
-        c["mounts"].remove(m)
-        c["dotfiles"] = None
-    df = c["dotfiles"]
-    if df and not (Path(df["source"]) / df["script"]).is_file():
-        warn(
-            f"dotfiles script {Path(df['source']) / df['script']} not found: no dotfiles for {name} (set 'dotfiles' in {config_path()})"
-        )
-        c["mounts"] = [m for m in c["mounts"] if not (m.get("optional") and m["source"] == df["source"])]
-        c["dotfiles"] = None
+
+
+def provision(vm: str, c: Settings) -> None:
+    """Install and run everything the config lists. Repeatable: `capsule provision` calls it on an existing VM."""
     u = c["user"]["name"]
-    if c["mounts"] and (c["user"]["uid"], c["user"]["gid"]) != (os.getuid(), os.getgid()):
-        warn(
-            f"you are {os.getuid()}:{os.getgid()} but the VM user is {c['user']['uid']}:{c['user']['gid']}: "
-            "files on mounts will show wrong ownership"
-        )
-    ram_warning(to_mib(c["memory"]))
-    if id_warning(c["user"]):
-        warn(id_warning(c["user"]))
-    if c["tailscale"] and not tailscale_key(c):
-        warn(
-            f"no Tailscale key (put one in {host_path(c['tailscale']['key_file'])} or export TS_AUTHKEY): "
-            f"{name} would not join your tailnet. See the README, section 2."
-        )
-        if sys.stdin.isatty() and not confirm(
-            "Create the VM anyway (reachable only with `capsule " + name + "`)?", default=True
-        ):
-            die("aborted: add the Tailscale key, then run the command again")
-
-    step(
-        f"Creating {bold(name)}: {c['cpu']} CPU, {c['memory']} RAM, {c['disk']} disk, "
-        f"user {u}:{c['user']['uid']}:{c['user']['gid']}, {len(c['mounts'])} mount(s)"
-    )
-    incus(
-        "init",
-        c["image"],
-        name,
-        "--vm",
-        "-p",
-        "default",
-        "-c",
-        f"limits.cpu={c['cpu']}",
-        "-c",
-        f"limits.memory={c['memory']}",
-        "-c",
-        f"cloud-init.user-data={user_data(c)}",
-        "-c",
-        f"user.capsule.user={u}",
-        "-d",
-        f"root,size={c['disk']}",
-    )
-    try:
-        provision(name, c)
-    except (CapsuleError, KeyboardInterrupt):
-        print(
-            f"\nThe half-built VM was kept so you can inspect it (incus exec {name} -- bash). "
-            f"Remove it with `capsule rm {name}`, then retry.",
-            file=sys.stderr,
-        )
-        raise
-
-
-def provision(name: str, c: Settings) -> None:
-    """Everything after the VM exists: mounts, boot, tools, dotfiles, mise, Tailscale."""
-    u = c["user"]["name"]
-    for m in c["mounts"]:
-        dev = "mount-" + (re.sub(r"[^a-zA-Z0-9]+", "-", m["path"]).strip("-") or "root")
-        incus(
-            "config",
-            "device",
-            "add",
-            name,
-            dev,
-            "disk",
-            f"source={m['source']}",
-            f"path={m['path']}",
-            *(["readonly=true"] if m["readonly"] else []),
-        )
-
-    step(
-        f"Booting and installing tools (a few minutes; everything: incus exec {name} -- tail -f /var/log/cloud-init-output.log)"
-    )
-    incus("start", name)
-    wait_agent(name)
-    wait_provision(name)
-    if incus("exec", name, "--", "id", "-u", u, capture=True).stdout.strip() != str(c["user"]["uid"]):
-        die(f"user {u} did not get uid {c['user']['uid']} (the image may ship its own user with that uid)")
-    got = incus("exec", name, "--", "id", "-g", u, capture=True).stdout.strip()
-    if got != str(c["user"]["gid"]):
-        warn(
-            f"user {u} got gid {got} instead of {c['user']['gid']} (that gid is probably used by a system group in the "
-            "image): files on mounts will show the wrong group. Set user.gid to a free number, such as 1000, in the config."
-        )
-
+    if c["packages"]:
+        step(f"Installing packages: {' '.join(c['packages'])}")
+        names = " ".join(map(shlex.quote, c["packages"]))
+        cmd = f"export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq -o Dpkg::Use-Pty=0 {names}"
+        if incus("exec", vm, "--", "sh", "-c", cmd, check=False).returncode != 0:
+            warn("apt could not install the packages: check the names under 'packages', then run `capsule provision`")
     df = c["dotfiles"]
     if df:
         step(f"Running dotbot ({df['install']} in {df['path']})")
-        if as_user(name, c, df["install"], cwd=df["path"]).returncode != 0:
-            warn(
-                f"the dotfiles install command failed; check 'dotfiles' in {config_path()}, "
-                f"then run it by hand: capsule {name} 'cd {df['path']} && {df['install']}'"
-            )
+        if as_user(vm, u, in_folder(df["path"], df["install"])).returncode != 0:
+            warn("the dotfiles install command failed; check 'dotfiles' in your config, then run `capsule provision`")
     for spec in c["mise"]:
         step(f"Installing {spec} with mise")
-        if as_user(name, c, f"mise use -g -y {shlex.quote(spec)}").returncode != 0:
+        if as_user(vm, u, f"mise use -g -y {shlex.quote(spec)}").returncode != 0:
             warn(
                 f"mise could not install '{spec}': check the name with `mise registry`, or use a backend such as "
-                f"github:owner/repo ('mise' in {config_path()})"
+                "github:owner/repo"
             )
-    as_user(
-        name, c, "command -v herdr >/dev/null && herdr integration install claude"
-    )  # herdr's Claude hook, if herdr is installed
+    # herdr's Claude hook, if herdr is installed
+    as_user(vm, u, "if command -v herdr >/dev/null; then herdr integration install claude; fi")
     for cmd in c["run"]:
         step(f"Running: {cmd}")
-        if as_user(name, c, cmd).returncode != 0:
+        if as_user(vm, u, cmd).returncode != 0:
             warn(f"command failed: {cmd}")
+    join_tailscale(vm, c)
 
-    reach = f"capsule {name}"
+
+def join_tailscale(vm: str, c: Settings) -> None:
     ts = c["tailscale"]
-    if ts:
-        key = tailscale_key(c)
-        if key:
-            tag = ts["tag"].replace("{name}", name)
-            step(f"Joining Tailscale as {tag}")
-            with tempfile.NamedTemporaryFile("w") as f:  # created with mode 600
-                f.write(key)
-                f.flush()
-                incus("file", "push", "--mode", "600", f.name, f"{name}/run/ts-authkey")
-            incus(
-                "exec",
-                name,
-                "--",
-                "tailscale",
-                "up",
-                "--auth-key=file:/run/ts-authkey",
-                f"--hostname={name}",
-                f"--advertise-tags={tag}",
-                "--ssh",
-            )
-            incus("exec", name, "--", "rm", "-f", "/run/ts-authkey")
-            reach = f"ssh {name}   (from any device on your tailnet)\n    capsule {name}   (from this laptop)"
-        else:
-            print(
-                f"(not on your tailnet; later, in the VM: tailscale up --ssh --advertise-tags={ts['tag'].replace('{name}', name)})"
-            )
-    print(f"\n{green('✓')} {bold(name)} is ready:\n    {reach}")
-    offer_to_record = name not in config_vms() and sys.stdin.isatty()
-    if offer_to_record and confirm(
-        f"\nAdd {name} to {config_path().name} so `capsule up` and `capsule rebuild` keep its settings?",
-        default=True,
-    ):
-        add_to_config(name)
+    if not ts or incus("exec", vm, "--", "tailscale", "ip", "-4", check=False, capture=True).stdout.strip():
+        return  # disabled, or already joined
+    key, tag = tailscale_key(c), ts["tag"].replace("{name}", vm)
+    if not key:
+        print("(not on your tailnet: add a Tailscale key, then run `capsule provision`)")
+        return
+    step(f"Joining Tailscale as {tag}")
+    with tempfile.NamedTemporaryFile("w") as f:  # created with mode 600
+        f.write(key)
+        f.flush()
+        incus("file", "push", "--mode", "600", f.name, f"{vm}/run/ts-authkey")
+    try:
+        up = ["tailscale", "up", "--auth-key=file:/run/ts-authkey", f"--hostname={vm}", f"--advertise-tags={tag}"]
+        if incus("exec", vm, "--", *up, "--ssh", check=False).returncode != 0:
+            warn("could not join your tailnet: check the key and its tags, then run `capsule provision`")
+    finally:
+        incus("exec", vm, "--", "rm", "-f", "/run/ts-authkey", check=False)

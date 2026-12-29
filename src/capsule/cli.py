@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
 import shutil
 import sys
+from importlib.metadata import version
 
+from capsule.commands.access import cmd_port, cmd_ssh, cmd_ssh_config
 from capsule.commands.completion import cmd_complete, cmd_completion
 from capsule.commands.host import cmd_acl, cmd_doctor, cmd_setup
-from capsule.commands.settings import cmd_config, cmd_edit
-from capsule.commands.snapshots import cmd_restore, cmd_snap, cmd_snaps
-from capsule.commands.vms import cmd_add, cmd_ls, cmd_new, cmd_open, cmd_power, cmd_rebuild, cmd_rm, cmd_shell, cmd_up
-from capsule.defaults import COMMANDS, SIZES
+from capsule.commands.info import cmd_config, cmd_global_status, cmd_status, cmd_validate
+from capsule.commands.lifecycle import (
+    cmd_destroy,
+    cmd_halt,
+    cmd_init,
+    cmd_provision,
+    cmd_rebuild,
+    cmd_reload,
+    cmd_resume,
+    cmd_suspend,
+    cmd_up,
+)
+from capsule.commands.snapshots import cmd_delete, cmd_list, cmd_restore, cmd_save
+from capsule.defaults import COMMANDS, RENAMED
 from capsule.errors import CapsuleError, die
 from capsule.incus import incus
 from capsule.paths import config_path
@@ -20,33 +33,37 @@ from capsule.scaffold import ensure_config
 from capsule.ui import confirm
 
 HELP = """\
-capsule: customer VMs on Incus
+capsule: a lightweight Vagrant for Incus. One VM per project, described by its Capsulefile.
 
-Everyday
-  capsule <vm>              open a shell (herdr) in the VM; starts it, or creates it if defined in the config
-  capsule new [vm]          create a VM; with no name it asks a few questions
-                            [--size small|medium|large] [--cpu N] [--ram 8GiB] [--disk 40GiB]
-  capsule up [vm...]        create/start the VMs defined under `vms:` in the config
-  capsule add <vm>          record a VM's settings under `vms:` in the config (from the VM itself, or from flags)
-  capsule ls                list VMs, state, IP, size, last snapshot
-  capsule open <vm> [port]  show the URLs of a dev server in the VM [--browser] [--forward|--unforward to localhost]
-  capsule start|stop|restart <vm...>
-  capsule shell <vm> [cmd...]   run a command in the VM instead of the shell
+  capsule init [box]              write a Capsulefile in this folder [--minimal] [--force]
+  capsule up [machine...]         create, start and provision the VM [--provision]
+  capsule ssh [machine] [-c cmd]  open a shell in the VM, or run one command
 
-Safety net
-  capsule snap <vm> [name]  snapshot before something risky (default name: pre-ai)
-  capsule snaps <vm>        list snapshots
-  capsule restore <vm> [name]   roll back (asks first)
-  capsule rebuild <vm>      recreate from the current config; the old VM is kept as <vm>-prev
-  capsule rm <vm>           delete a VM and all its data
+  capsule halt [machine...]       stop the VM [--force]
+  capsule reload [machine...]     restart it and apply Capsulefile changes [--provision]
+  capsule provision [machine...]  install packages, mise tools and dotfiles, and run `run:` again
+  capsule suspend | resume [machine...]
+                                  pause the VM (it keeps its RAM) and continue
+  capsule destroy [machine...]    delete the VM and its data [--force]
+  capsule rebuild [machine]       start over from the Capsulefile; the old VM is kept as <vm>-prev
 
-Setup and help
-  capsule setup             one-time host setup (installs incus; uses sudo)
-  capsule doctor            check the host, config and VMs, with a fix for every problem
-  capsule config [vm]       show the effective settings
-  capsule edit              edit the config file ({path})
-  capsule acl               print the Tailscale policy for your VMs
+  capsule status [machine...]     this project's VMs
+  capsule global-status           every capsule VM on this computer
+  capsule snapshot save | restore | delete [machine] <name>
+  capsule snapshot list [machine]
+  capsule port [machine]          forwarded ports and the VM's address
+  capsule ssh-config [machine]    an OpenSSH config block (needs Tailscale)
+  capsule validate                check the Capsulefile
+  capsule config [machine]        show the effective settings
+
+  capsule setup                   one-time host setup (installs incus; uses sudo)
+  capsule doctor                  check the host and the config, with a fix for every problem
+  capsule acl                     print the Tailscale policy for your VMs
   capsule completion [bash|zsh]   tab completion: add  eval "$(capsule completion)"  to ~/.bashrc or ~/.zshrc
+
+[machine] is a machine of this project's Capsulefile, or any VM name from `capsule global-status`.
+Questions can be answered in advance with --yes (up, reload, rebuild, snapshot restore).
+Personal defaults: {path}
 """
 
 
@@ -59,59 +76,71 @@ def build_parser() -> argparse.ArgumentParser:
     p = Parser(prog="capsule", add_help=False)
     sub = p.add_subparsers(dest="command", required=True, parser_class=Parser)
 
-    def add(name, fn, *positionals, flags=()):
-        s = sub.add_parser(name, add_help=False)
-        for pos in positionals:
-            s.add_argument(pos[0], **(pos[1] if len(pos) > 1 else {}))
+    def add(name, fn, *flags, args=(), parent=sub):
+        """Register a subcommand. `args` holds (name, nargs) pairs, `flags` on/off options as "-f|--force"."""
+        s = parent.add_parser(name, add_help=False)
+        for arg, nargs in args:
+            s.add_argument(arg, nargs=nargs)
         for f in flags:
             s.add_argument(*f.split("|"), action="store_true")
         s.set_defaults(fn=fn)
         return s
 
-    s = add("new", cmd_new, ("name", {"nargs": "?"}))
-    s.add_argument("--size", choices=list(SIZES))
-    s.add_argument("--cpu"), s.add_argument("--memory", "--ram"), s.add_argument("--disk")
-    s = add("add", cmd_add, ("name",))
-    s.add_argument("--size", choices=list(SIZES))
-    s.add_argument("--cpu"), s.add_argument("--memory", "--ram"), s.add_argument("--disk")
-    add("up", cmd_up, ("names", {"nargs": "*"}))
-    add("shell", cmd_shell, ("name",), ("cmd", {"nargs": argparse.REMAINDER}))
-    add("ls", cmd_ls)
-    add("open", cmd_open, ("name",), ("port", {"nargs": "?"}), flags=("--browser", "--forward", "--unforward"))
-    for n in ("start", "stop", "restart"):
-        add(n, cmd_power, ("names", {"nargs": "+"}))
-    add("snap", cmd_snap, ("name",), ("snapname", {"nargs": "?", "default": "pre-ai"}))
-    add("snaps", cmd_snaps, ("name",))
-    add("restore", cmd_restore, ("name",), ("snapname", {"nargs": "?", "default": "pre-ai"}), flags=("-y|--yes",))
-    add("rebuild", cmd_rebuild, ("name",), flags=("-y|--yes",))
-    add("rm", cmd_rm, ("name",), flags=("-y|--yes",))
-    add("config", cmd_config, ("name", {"nargs": "?"}))
-    for n, fn in (("edit", cmd_edit), ("doctor", cmd_doctor), ("setup", cmd_setup), ("acl", cmd_acl)):
-        add(n, fn)
-    add("completion", cmd_completion, ("shell", {"nargs": "?", "choices": ["bash", "zsh"]}))
-    add("_complete", cmd_complete, ("what", {"choices": ["commands", "vms"]}))
+    several, one = [("names", "*")], [("name", "?")]
+    yes, force = "-y|--yes", "-f|--force"
+    add("init", cmd_init, force, "-m|--minimal", args=[("box", "?")])
+    add("up", cmd_up, "--provision", yes, args=several)
+    add("ssh", cmd_ssh, args=one).add_argument("-c", "--command", dest="command_line")
+    add("halt", cmd_halt, force, args=several)
+    add("reload", cmd_reload, "--provision", yes, args=several)
+    add("provision", cmd_provision, args=several)
+    add("suspend", cmd_suspend, args=several)
+    add("resume", cmd_resume, args=several)
+    add("destroy", cmd_destroy, force, args=several)
+    add("rebuild", cmd_rebuild, yes, args=one)
+    add("status", cmd_status, args=several)
+    add("global-status", cmd_global_status)
+    snapshot = sub.add_parser("snapshot", add_help=False)
+    actions = snapshot.add_subparsers(dest="action", required=True, parser_class=Parser)
+    words = [("words", "+")]
+    add("save", cmd_save, force, args=words, parent=actions)
+    add("restore", cmd_restore, yes, args=words, parent=actions)
+    add("list", cmd_list, args=one, parent=actions)
+    add("delete", cmd_delete, args=words, parent=actions)
+    add("port", cmd_port, args=one)
+    add("ssh-config", cmd_ssh_config, args=one)
+    add("validate", cmd_validate)
+    add("config", cmd_config, args=one)
+    add("setup", cmd_setup)
+    add("doctor", cmd_doctor)
+    add("acl", cmd_acl)
+    add("completion", cmd_completion).add_argument("shell", nargs="?", choices=["bash", "zsh"])
+    add("_complete", cmd_complete).add_argument("what", choices=["commands", "vms"])
     return p
 
 
 NO_CONFIG_FILE = ("acl", "completion", "_complete")  # do not create the config file on first run
-NO_INCUS_NEEDED = ("config", "edit", "setup", "acl", "doctor", "completion", "_complete")
+NO_INCUS_NEEDED = ("init", "validate", "config", "setup", "acl", "doctor", "completion", "_complete")
 
 
-def normalise_argv(argv: list[str]) -> list[str] | None:
-    """Apply the CLI conventions; returns None when help was printed and nothing else should run.
-
-    - no arguments means `ls`
-    - `capsule acme` means `capsule shell acme`, so a VM name works like a command
-    - `capsule <command> --help` prints the command list
-    """
-    if not argv:
-        return ["ls"]
-    if argv[0] in ("-h", "--help", "help") or (len(argv) > 1 and argv[0] in COMMANDS and argv[1] in ("-h", "--help")):
+def check_command(argv: list[str]) -> bool:
+    """False when help or the version was printed and nothing else should run. Dies on an unknown command."""
+    if not argv or argv[0] in ("-h", "--help", "help") or (argv[0] in COMMANDS and {"-h", "--help"} & set(argv[1:2])):
         print(HELP.format(path=config_path()))
-        return None
-    if not argv[0].startswith("-") and argv[0] not in COMMANDS + ["_complete"]:
-        return ["shell", *argv]
-    return argv
+        return False
+    if argv[0] in ("-v", "--version"):
+        print(f"capsule {version('capsule-vm')}")
+        return False
+    if argv[0] not in [*COMMANDS, "_complete"]:
+        close = difflib.get_close_matches(argv[0], COMMANDS, 1)
+        if argv[0] in RENAMED:
+            hint = f"since 0.2 it is: capsule {RENAMED[argv[0]]}"
+        else:
+            hint = (
+                f"did you mean `capsule {close[0]}`?" if close else "see `capsule help`; to open a VM: capsule ssh <vm>"
+            )
+        die(f"'{argv[0]}' is not a capsule command", hint)
+    return True
 
 
 def preflight(args: argparse.Namespace) -> int | None:
@@ -130,8 +159,7 @@ def preflight(args: argparse.Namespace) -> int | None:
 
 def run(argv: list[str]) -> int | None:
     """Parse and execute one command line. Raises CapsuleError for failures the user can fix."""
-    argv = normalise_argv(argv)
-    if argv is None:
+    if not check_command(argv):
         return 0
     if os.getuid() == 0:
         die(
@@ -139,6 +167,8 @@ def run(argv: list[str]) -> int | None:
             "run it as your normal user; `capsule setup` calls sudo itself where needed",
         )
     args = build_parser().parse_args(argv)
+    if args.command == "snapshot" and len(getattr(args, "words", [])) > 2:
+        die("too many arguments", "use: capsule snapshot save|restore|delete [machine] <name>")
     if args.command not in NO_CONFIG_FILE:
         ensure_config()
     if args.command not in NO_INCUS_NEEDED:
@@ -150,6 +180,8 @@ def run(argv: list[str]) -> int | None:
 
 def main() -> None:
     """Console-script entry point: run the command line and turn failures into a message and an exit status."""
+    if hasattr(sys.stdout, "reconfigure"):  # keep our lines in order with those of incus when piped to a file
+        sys.stdout.reconfigure(line_buffering=True)
     try:
         sys.exit(run(sys.argv[1:]) or 0)
     except CapsuleError as error:

@@ -1,34 +1,68 @@
-"""Snapshot commands: snap, snaps, restore."""
+"""`capsule snapshot save|restore|list|delete`."""
 
 from __future__ import annotations
 
 import argparse
 
 from capsule.errors import die
-from capsule.incus import incus, instances, need_vm
+from capsule.incus import incus, wait_agent
+from capsule.machine import KEY, Machine, stamp, target
 from capsule.ui import confirm
 
 
-def cmd_snap(a: argparse.Namespace) -> None:
-    need_vm(a.name)
-    incus("snapshot", "delete", a.name, a.snapname, check=False, capture=True)
-    incus("snapshot", "create", a.name, a.snapname)
-    print(f"Snapshot {a.name}/{a.snapname} created. Roll back with: capsule restore {a.name} {a.snapname}")
+def pick(a: argparse.Namespace) -> tuple[Machine, str]:
+    """`[machine] name`, as in Vagrant: a single word is the snapshot's name."""
+    m = target(a.words[0] if len(a.words) == 2 else None)
+    name = a.words[-1]
+    if name.startswith("-") or "/" in name or any(ch.isspace() for ch in name):
+        die(f"invalid snapshot name '{name}'", "use letters, digits and dashes")
+    return m, name
 
 
-def cmd_snaps(a: argparse.Namespace) -> None:
-    need_vm(a.name)
-    incus("snapshot", "list", a.name)
+def saved(m: Machine) -> list[str]:
+    m.vm  # noqa: B018 (fails when not created)
+    return [s["name"] for s in m.info.get("snapshots") or []]
+
+
+def need(m: Machine, name: str) -> None:
+    names = saved(m)
+    if name not in names:
+        hint = f"available: {', '.join(names)}" if names else "take one with `capsule snapshot save <name>`"
+        die(f"{m.vm} has no snapshot '{name}'", hint)
+
+
+def cmd_save(a: argparse.Namespace) -> None:
+    m, name = pick(a)
+    if name in saved(m):
+        if not a.force:
+            die(f"{m.vm} already has a snapshot '{name}'", "pick another name, or replace it with --force")
+        incus("snapshot", "delete", m.vm, name)
+    incus("snapshot", "create", m.vm, name)
+    print(f"{m.vm}: saved '{name}'. Synced folders are not included. Roll back: capsule snapshot restore {name}")
 
 
 def cmd_restore(a: argparse.Namespace) -> None:
-    need_vm(a.name)
-    snaps = [x["name"] for i in instances() if i["name"] == a.name for x in (i.get("snapshots") or [])]
-    if a.snapname not in snaps:
-        die(
-            f"{a.name} has no snapshot '{a.snapname}'",
-            f"available: {', '.join(snaps)}" if snaps else f"take one first: capsule snap {a.name}",
-        )
-    if not confirm(f"Roll {a.name} back to '{a.snapname}'? Changes since then are lost.", yes=a.yes):
+    m, name = pick(a)
+    need(m, name)
+    if not confirm(f"Roll {m.vm} back to '{name}'? Changes since then are lost.", yes=a.yes, flag="--yes"):
         die("aborted")
-    incus("snapshot", "restore", a.name, a.snapname)
+    # Incus restores the VM's config with its disk, our keys included: put back where the VM belongs *now*.
+    keys = {k: stamp(m.info, k) for k in ("root", "machine")}
+    incus("snapshot", "restore", m.vm, name)
+    for k, v in keys.items():
+        incus("config", *(["set", m.vm, f"{KEY}{k}={v}"] if v else ["unset", m.vm, KEY + k]))
+    if m.state == "running":  # Incus restarts it
+        wait_agent(m.vm)
+    print(f"{m.vm}: restored '{name}'. If the Capsulefile changed since then: capsule reload")
+
+
+def cmd_list(a: argparse.Namespace) -> None:
+    m = target(a.name)
+    print("\n".join(saved(m)) or "No snapshots yet: capsule snapshot save <name>")
+
+
+def cmd_delete(a: argparse.Namespace) -> None:
+    m, name = pick(a)
+    need(m, name)
+    incus("snapshot", "delete", m.vm, name)
+    print(f"{m.vm}: deleted snapshot '{name}'")

@@ -1,4 +1,4 @@
-"""capsule: one Incus VM per project, configured by a YAML file.
+"""capsule: a lightweight Vagrant for Incus, one VM per project described by a Capsulefile.
 
 The package is split by responsibility; see CONTRIBUTING.md for the architecture. `capsule.cli.main` is the
 console-script entry point.

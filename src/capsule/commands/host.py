@@ -6,17 +6,21 @@ import argparse
 import getpass
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from capsule.config import config_vms, host_path, load_config, resolve
-from capsule.defaults import DEFAULTS, RESERVE_MIB
+from capsule.config import host_path, resolve
+from capsule.defaults import CAPSULEFILE, DEFAULTS, RESERVE_MIB
 from capsule.errors import CapsuleError, die
-from capsule.incus import incus
+from capsule.incus import incus, runs_vms
+from capsule.machine import machines_of, managed, planned_name, stamp
 from capsule.paths import config_path
+from capsule.ports import PROXY
+from capsule.project import find_project
 from capsule.provision import id_warning
 from capsule.ui import confirm, green, step, warn
 from capsule.units import host_mem_mib, to_mib
@@ -125,6 +129,31 @@ def no_drop_problem(path: Path = DOCKER_DAEMON_JSON) -> str | None:
         return f"{path} is not valid ({error})"
 
 
+def ufw_enabled(path: Path = Path("/etc/ufw/ufw.conf")) -> bool:
+    try:
+        return "ENABLED=yes" in path.read_text()
+    except OSError:
+        return False
+
+
+def lift_forward_drop(sudo) -> None:
+    """Undo a FORWARD policy of DROP that Docker set earlier: ip-forward-no-drop only stops it from doing so again."""
+    r = subprocess.run(["sudo", "iptables", "-S", "FORWARD"], capture_output=True, text=True)
+    if "-P FORWARD DROP" not in r.stdout:
+        return
+    how = "sudo iptables -P FORWARD ACCEPT, or reboot"
+    if ufw_enabled():  # then the policy may be the user's own choice
+        warn("the firewall drops forwarded traffic, which cuts VMs off: sudo ufw route allow in on incusbr0")
+    elif not sys.stdin.isatty() or not confirm(
+        "The firewall still drops forwarded traffic from before, which cuts the VMs off. Accept it now (a reboot does the same)?",
+        default=True,
+    ):
+        warn(f"VMs have no internet until you run: {how}")
+    else:
+        step("Setting the iptables FORWARD policy to ACCEPT")
+        sudo("iptables", "-P", "FORWARD", "ACCEPT")
+
+
 def fix_docker(sudo) -> None:
     """Stop Docker from setting the iptables FORWARD policy to DROP, which cuts the VMs off (ADR 16)."""
     version = docker_version()
@@ -148,6 +177,7 @@ def fix_docker(sudo) -> None:
         return
     if new is None:
         step(f"Docker already leaves VM traffic alone ({NO_DROP} in {path})")
+        lift_forward_drop(sudo)
         return
     question = (
         f"Docker is installed; by default it drops forwarded traffic, which cuts the VMs off. "
@@ -162,6 +192,14 @@ def fix_docker(sudo) -> None:
         sudo("cp", "-p", str(path), f"{path}.capsule-bak")
     sudo("tee", str(path), input=new, stdout=subprocess.DEVNULL)
     sudo("systemctl", "restart", "docker")
+    lift_forward_drop(sudo)
+
+
+def vm_packages(machine: str | None = None) -> list[str]:
+    """What Incus needs to run VMs. Its own package does not depend on (or even recommend) QEMU."""
+    arm = (machine or platform.machine()) in ("aarch64", "arm64")
+    qemu = ["qemu-system-arm", "qemu-efi-aarch64"] if arm else ["qemu-system-x86", "ovmf"]
+    return [*qemu, "qemu-system-modules-spice", "gdisk"]
 
 
 def cmd_setup(_: argparse.Namespace) -> None:
@@ -186,14 +224,17 @@ def cmd_setup(_: argparse.Namespace) -> None:
         step("Checking Docker")
         fix_docker(sudo)
     step("Installing incus")
-    sudo("apt-get", "install", "-y", "incus", "virtiofsd")
+    sudo("apt-get", "install", "-y", "incus", "virtiofsd", *vm_packages())
+    sudo("systemctl", "restart", "incus")  # it only looks for QEMU when it starts; running VMs keep running
     sudo("usermod", "-aG", "incus-admin", getpass.getuser())
     if subprocess.run(["sudo", "incus", "network", "show", "incusbr0"], capture_output=True).returncode == 0:
         step("Incus already initialised")
     else:
         step("Initialising incus (storage pool 'default', bridge incusbr0 on 10.77.0.0/24)")
         sudo("incus", "admin", "init", "--preseed", input=PRESEED)
-    print(f"\n{green('✓')} Done. Log out and in again (group change), then: capsule new")
+    print(
+        f"\n{green('✓')} Done. Log out and in again (group change), then, in a project folder: capsule init && capsule up"
+    )
 
 
 def cmd_doctor(_: argparse.Namespace) -> int:
@@ -224,6 +265,10 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         no("incus is not installed", "capsule setup")
     elif incus("list", "-f", "csv", "-c", "n", check=False, capture=True).returncode == 0:
         ok("incus installed and reachable")
+        if runs_vms():
+            ok("incus can run VMs (QEMU found)")
+        else:
+            no("incus cannot run VMs: QEMU is missing", "capsule setup")
     else:
         no("cannot talk to incus", "capsule setup, then log out and in (incus-admin group)")
     if docker_installed():
@@ -238,6 +283,8 @@ def cmd_doctor(_: argparse.Namespace) -> int:
             meh(f"Docker will cut VMs off the network: {problem}", f"capsule setup, or {NO_DROP_HOW}")
         else:
             ok(f"Docker leaves VM traffic alone ({NO_DROP})")
+    if not shutil.which("systemd-run") or not any(Path(p).exists() for p in PROXY):
+        meh("systemd-run or systemd-socket-proxyd missing: forwarded_ports will not work", "install systemd's tools")
     try:
         free = shutil.disk_usage("/var/lib/incus" if Path("/var/lib/incus").exists() else "/").free / 2**30
         if free >= 50:
@@ -252,20 +299,28 @@ def cmd_doctor(_: argparse.Namespace) -> int:
 
     print("Config")
     try:
-        load_config()
-        cfgs = {n or "(defaults)": resolve(n or "<name>") for n in [None, *config_vms()]}
+        cfgs = {"(defaults)": resolve()}
         ok(f"{config_path()} " + ("is valid" if config_path().exists() else "will be created on first use"))
+        project = find_project()
+        if project:
+            cfgs.update({n: project.settings(n) for n in project.machines})
+            ok(f"{project.file} is valid")
+        else:
+            print(f"        (no {CAPSULEFILE} here: only your personal config is checked)")
     except CapsuleError as error:
-        no(f"config is invalid: {error}" + (f" ({error.hint})" if error.hint else ""), "capsule edit")
+        no(
+            f"config is invalid: {error}" + (f" ({error.hint})" if error.hint else ""),
+            f"edit {config_path()} or the {CAPSULEFILE}",
+        )
         return 1
     seen = set()
     for n, c in cfgs.items():
-        for m in c["mounts"]:
+        for m in c["synced_folders"]:
             if m["source"] in seen:
                 continue
             seen.add(m["source"])
             if Path(m["source"]).is_dir():
-                ok(f"mount source {m['source']}")
+                ok(f"synced folder {m['source']}")
             elif m.get("optional"):
                 meh(
                     f"dotfiles folder {m['source']} missing (dotfiles will be skipped)",
@@ -273,8 +328,8 @@ def cmd_doctor(_: argparse.Namespace) -> int:
                 )
             else:
                 no(
-                    f"mount source {m['source']} missing (used by {n})",
-                    f"mkdir -p {m['source']}, or remove it from 'mounts'",
+                    f"synced folder {m['source']} missing (used by {n})",
+                    f"mkdir -p {m['source']}, or remove it from 'synced_folders'",
                 )
         u = c["user"]
         if id_warning(u) and n == "(defaults)":
@@ -282,7 +337,7 @@ def cmd_doctor(_: argparse.Namespace) -> int:
                 id_warning(u)[0].upper() + id_warning(u)[1:],
                 "set user.uid and user.gid (for example to 1000) in the config",
             )
-        if c["mounts"] and (u["uid"], u["gid"]) != (os.getuid(), os.getgid()):
+        if c["synced_folders"] and (u["uid"], u["gid"]) != (os.getuid(), os.getgid()):
             meh(
                 f"{n}: VM user {u['name']}:{u['uid']}:{u['gid']} differs from you ({os.getuid()}:{os.getgid()}): "
                 "mounted files will show wrong ownership",
@@ -294,43 +349,56 @@ def cmd_doctor(_: argparse.Namespace) -> int:
             ok("Tailscale key available")
         else:
             meh(
-                "no Tailscale key: new VMs will not join your tailnet",
+                "no Tailscale key: VMs will not join your tailnet",
                 f"save an OAuth client secret in {sorted(keyfiles)[0]} (mode 600) or export TS_AUTHKEY",
             )
     total = host_mem_mib()
     defined = sum(to_mib(c["memory"]) for n, c in cfgs.items() if n != "(defaults)")
     if total and defined > total - RESERVE_MIB:
         meh(
-            f"VMs in your config reserve {defined / 1024:.0f} GiB RAM in total, host has {total / 1024:.0f} GiB: "
+            f"this project's VMs reserve {defined / 1024:.0f} GiB RAM in total, host has {total / 1024:.0f} GiB: "
             "they cannot all run at once",
-            "use size: small, lower 'ram', or keep some VMs stopped",
+            "use size: small, lower 'ram', or halt the VMs you do not need",
         )
     print("\n" + (green("All good.") if not bad[0] else "Fix the FAIL items above."))
     return bad[0]
 
 
 def cmd_acl(_: argparse.Namespace) -> None:
-    """Print the Tailscale policy fragment for the VMs in the config (merge it into your tailnet policy by hand)."""
-    names = list(config_vms()) or ["acme"]
-    tags, users = [], set()
-    for n in names:
-        c = resolve(n)
+    """Print the Tailscale policy fragment for your VMs (merge it into your tailnet policy by hand)."""
+    vms: dict[str, str] = {}
+    try:
+        existing = managed() if shutil.which("incus") else []
+    except CapsuleError:  # incus not reachable: still useful for the current project
+        existing = []
+    for i in existing:
+        vms[i["name"]] = stamp(i, "user")
+    project = find_project()
+    for m in machines_of(project, existing) if project else []:
+        c, name = m.settings(), planned_name(m, set(vms))
         if c["tailscale"]:
-            tags.append(c["tailscale"]["tag"].replace("{name}", n))
-            users.add(c["user"]["name"])
-    if not tags:
-        die("no VM has Tailscale enabled")
+            vms[name] = c["user"]["name"]
+        else:
+            vms.pop(name, None)
+    example = not vms
+    c = resolve()
+    if not c["tailscale"]:
+        die("Tailscale is disabled", f"remove `tailscale: null` from {config_path()}")
+    if example:
+        vms = {"acme": c["user"]["name"]}
+    tags = [c["tailscale"]["tag"].replace("{name}", n) for n in sorted(vms)]
+    users = sorted(set(vms.values()))
     policy = {
         "tagOwners": {t: ["autogroup:admin"] for t in tags},
         "acls": [{"action": "accept", "src": ["autogroup:member"], "dst": [f"{t}:*" for t in tags]}],
-        "ssh": [{"action": "accept", "src": ["autogroup:member"], "dst": tags, "users": sorted(users)}],
+        "ssh": [{"action": "accept", "src": ["autogroup:member"], "dst": tags, "users": users}],
     }
     print(
         "// Tailscale policy fragment for your VMs. Merge into your tailnet policy; do not paste over it.\n"
-        "// Your devices reach every VM; no rule lets a tag:cust-* node reach anything, so VMs are isolated\n"
-        "// from each other and from your devices. With an OAuth client allowed to apply tag:cust-*, you\n"
+        "// Your devices reach every VM; no rule lets a tag:cust-* node reach anything over Tailscale.\n"
+        "// (On this computer VMs can still reach each other: see the README.) With an OAuth client allowed to apply tag:cust-*, you\n"
         '// can skip tagOwners. Add "tcp:<port>" destinations if you restrict ports.'
     )
     print(json.dumps(policy, indent=2))
-    if not config_vms():
-        print("// (no vms: in your config, so 'acme' is an example; run again after adding yours)", file=sys.stderr)
+    if example:
+        print("// (no VMs yet, so 'acme' is an example; run again after `capsule up`)", file=sys.stderr)

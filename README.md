@@ -1,84 +1,85 @@
 # capsule
 
-**One Incus VM per project, configured by one YAML file.**
+**A lightweight Vagrant for Incus: one VM per project, described by a `Capsulefile`.**
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 
-`capsule` creates, opens, snapshots, rebuilds and deletes isolated [Incus](https://linuxcontainers.org/incus/) virtual machines, one per customer or project, on a Linux machine you own. You work in them over SSH and [Tailscale](https://tailscale.com), with the [herdr](https://herdr.dev) terminal UI, and you can run AI coding agents inside a VM instead of on your host.
+`capsule` gives each project its own isolated [Incus](https://linuxcontainers.org/incus/) virtual machine on a Linux machine you own. If you know `vagrant up`, `vagrant ssh` and `vagrant destroy`, you know capsule. You can also reach the VMs from your other devices over [Tailscale](https://tailscale.com), and run AI coding agents inside a VM instead of on your host.
 
 ```console
-$ capsule new            # answers a few questions, builds the VM, joins your tailnet
-$ capsule acme           # opens a shell in it
-$ capsule snap acme      # snapshot before something risky
+$ cd ~/code/acme
+$ capsule init           # writes a Capsulefile
+$ capsule up             # builds and starts the VM
+$ capsule ssh            # opens a shell in it, in /capsule (this folder)
 ```
 
-> **Status: early (0.1).** The configuration and cloud-init logic are unit-tested without Incus, but the tool has not yet been verified end to end on real hardware. Expect rough edges on your first `capsule new` and see [Project status](#project-status). Issues and pull requests are welcome.
+> **Status: early (0.2).** Tried end to end on one real host (Pop!_OS 24.04); Tailscale is the main part not verified yet. See [Project status](#project-status). Issues and pull requests are welcome.
 
 ## Contents
 
 - [Why capsule](#why-capsule) · [Features](#features) · [How it works](#how-it-works)
 - [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start)
-- [Usage](#usage): [create](#create-a-vm) · [work](#work-in-a-vm) · [snapshots and cleanup](#snapshots-rebuilds-and-cleanup) · [AI agents](#working-with-ai-agents)
+- [Usage](#usage): [the Capsulefile](#the-capsulefile) · [everyday commands](#everyday-commands) · [folders](#synced-folders) · [ports](#ports-and-networking) · [snapshots and rebuilds](#snapshots-and-rebuilds) · [AI agents](#working-with-ai-agents)
+- [Coming from Vagrant](#coming-from-vagrant) · [Coming from capsule 0.1](#coming-from-capsule-01)
 - [Configuration](#configuration) · [Command reference](#command-reference) · [Troubleshooting](#troubleshooting)
 - [Security model](#security-model-and-limitations) · [Updating and uninstalling](#updating-and-uninstalling)
 - [Project status](#project-status) · [Contributing](#contributing) · [License](#license)
 
 ## Why capsule
 
-When you juggle several customer projects on one machine, shared ports, shared tooling and shared credentials get messy, and an AI agent with a shell on your host can touch everything. Containers share a kernel, Docker-only setups hand out `docker.sock`, and heavier tools (Vagrant, Proxmox, Coder) need more than one person's laptop should carry.
+When you juggle several customer projects on one machine, shared ports, shared tooling and shared credentials get messy, and an AI agent with a shell on your host can touch everything. Containers share a kernel, Docker-only setups hand out `docker.sock`, and Vagrant brings Ruby, plugins, a provider and prebuilt boxes to look after.
 
-capsule gives each project its own VM with its own kernel, network stack and Tailscale node, and keeps the day-to-day interface down to a handful of commands. Two projects can both run a dev server on port 3000, and an agent in one VM cannot reach another.
+capsule keeps Vagrant's workflow and drops the rest: a small YAML file in the project, KVM through Incus, and an ordinary cloud image provisioned on the spot. Each VM has its own kernel and network stack. Two projects can both run a dev server on port 3000. The VMs are not firewalled from each other: see [Security model](#security-model-and-limitations).
 
 ## Features
 
-- **One command, instinctive:** `capsule acme` opens a shell, starting or creating the VM if needed. Typos suggest the right command.
-- **Guided or declarative:** `capsule new` asks a few questions; `capsule up` builds every VM listed in your config.
-- **Per-VM settings in one YAML file:** CPU, RAM (or `small`/`medium`/`large`), disk, user, mounts, apt packages, [mise](https://mise.jdx.dev) tools, dotfiles, Tailscale tag. Strict validation, with "did you mean" hints.
-- **Safe by default:** nothing from your host is shared with a VM unless you list it; VMs cannot reach each other.
-- **Your environment in every VM:** your user (same uid and gid, so mounted files keep their owner), your dotbot dotfiles mounted live from the host, your tools installed globally.
-- **Snapshots, rebuilds and a doctor:** `snap` / `restore`, `rebuild` from the current config, and `doctor`, which prints the fix for every problem.
-- **Reachable anywhere:** Tailscale SSH, `capsule open` for dev-server URLs and port forwarding.
-- **Tab completion** for commands and VM names (bash and zsh).
+- **Vagrant's commands:** `init`, `up`, `ssh`, `halt`, `reload`, `provision`, `suspend`, `destroy`, `status`, `global-status`, `snapshot`. They act on the nearest `Capsulefile`, from any subfolder.
+- **One committed file per project:** size, disk, synced folders, forwarded ports, apt packages, [mise](https://mise.jdx.dev) tools and shell commands. Strict validation, with "did you mean" hints.
+- **Nothing else in your project:** there is no `.vagrant/` equivalent. Incus remembers which VM belongs to which folder.
+- **Your own preferences stay yours:** dotfiles, tools, user and Tailscale live in a personal config that applies to every VM.
+- **A Capsulefile cannot quietly reach out:** a folder outside the project or a new port has to be approved by you first.
+- **Several machines** per project (`machines:`), and a separate VM per git worktree.
+- **A safety net:** snapshots, `rebuild` that keeps the old VM, and `doctor`, which prints the fix for every problem.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    subgraph tailnet["Your tailnet"]
-        dev["Your devices<br/>laptop, phone, tablet"]
-    end
     subgraph host["Linux host"]
-        cap["capsule<br/>+ capsule.yml"]
-        folders[("Host folders<br/>you choose to mount")]
+        file["~/code/acme<br/>Capsulefile"]
+        mine["~/.config/capsule/config.yml<br/>your preferences"]
+        cap["capsule"]
         subgraph incus["Incus (KVM)"]
-            vm1["VM acme<br/>tag:cust-acme"]
-            vm2["VM globex<br/>tag:cust-globex"]
+            vm1["VM acme"]
+            vm2["VM globex"]
         end
     end
+    subgraph tailnet["Your tailnet (optional)"]
+        dev["Your other devices"]
+    end
+    file --> cap
+    mine --> cap
     cap -->|"creates and manages"| vm1
     cap --> vm2
-    folders -.->|"virtiofs"| vm1
+    file -.->|"folder synced to /capsule"| vm1
     dev -->|"ssh, http"| vm1
-    dev --> vm2
-    vm1 -. "blocked by ACL" .- vm2
 ```
 
-`capsule` is a thin, friendly layer over the `incus` command line. A VM is built from the Debian 13 cloud image with generated cloud-init, so there is no template to maintain. The lifecycle:
+`capsule` is a thin layer over the `incus` command line. The life of a VM:
 
 ```mermaid
 flowchart LR
-    A["Install<br/>uv tool install"] --> B["Host setup<br/>capsule setup"]
-    B --> C["Tailscale<br/>ACL and key"]
-    C --> D["Configure<br/>capsule edit"]
-    D --> E["Create<br/>capsule new / up"]
-    E --> F["Work<br/>capsule acme"]
-    F -->|"before risky work"| G["Snapshot<br/>capsule snap"]
-    G --> F
-    F -->|"config changed"| H["Rebuild<br/>capsule rebuild"]
-    H --> F
-    F -->|"project done"| I["Delete<br/>capsule rm"]
+    A["capsule init"] --> B["capsule up"]
+    B --> C["capsule ssh"]
+    C -->|"edit the Capsulefile"| D["capsule reload<br/>or provision"]
+    D --> C
+    C -->|"done for today"| E["capsule halt"]
+    E --> B
+    C -->|"before risky work"| F["capsule snapshot save"]
+    F --> C
+    C -->|"project done"| G["capsule destroy"]
 ```
 
 ## Requirements
@@ -86,9 +87,10 @@ flowchart LR
 - A Linux host with hardware virtualisation (`kvm-ok` passes; enable VT-x/AMD-V in the firmware). Supported hosts: Debian 13+ and Ubuntu 24.04+, and derivatives (Pop!_OS, Mint, ...), all through apt. Developed on Pop!_OS 24.04; the other hosts are untested. `capsule setup` and `capsule doctor` warn on anything else but do not refuse. `sudo` must be installed (Debian's installer skips it when you set a root password).
 - [uv](https://docs.astral.sh/uv/), which installs capsule and its one dependency (PyYAML) in an isolated environment. Python 3.9 or newer.
 - Docker on the host is fine from Docker 28 on, once `capsule setup` has set `ip-forward-no-drop` (see below). Older Docker cuts the VMs off the network: upgrade it. Docker inside VMs always works.
-- A Tailscale account, with Tailscale on the host and on the devices you connect from. Optional: capsule works without it, VMs are then reachable only with `capsule <vm>` on the host.
+- A Tailscale account, with Tailscale on the host and on the devices you connect from. Optional: capsule works without it, VMs are then reachable only from the host, with `capsule ssh`.
+- systemd on the host, for `forwarded_ports`.
 - About 40 GB of free disk per VM (the default; `disk:` changes it) and RAM for the VMs you run at once.
-- Your user's uid and gid become the VM user's, so files on mounts keep your ownership (virtiofs does not remap ids). Nothing to configure unless you want a different name.
+- Your user's uid and gid become the VM user's, so files in synced folders keep your ownership (virtiofs does not remap ids). Nothing to configure unless you want a different name.
 
 ## Installation
 
@@ -99,9 +101,9 @@ uv tool install .                # puts `capsule` on your PATH; later: uv tool u
 
 Once published you will be able to install straight from git: `uv tool install git+<repository URL>`.
 
-**Set up the host (once).** `capsule setup` checks KVM, installs `incus` and `virtiofsd`, adds you to the `incus-admin` group, and creates the storage pool `default` and the bridge `incusbr0` (10.77.0.0/24). It uses sudo and is safe to re-run. Then **log out and in** so the group applies, and check that `incus list` works without sudo. If Docker is installed, setup offers to add `"ip-forward-no-drop": true` to `/etc/docker/daemon.json` (keeping your other settings, with a backup in `daemon.json.capsule-bak`) and restart Docker. Without it Docker sets the iptables FORWARD policy to DROP, which cuts the VMs off. Restarting Docker stops running containers unless `live-restore` is on. Run non-interactively, setup only prints the fix.
+**Set up the host (once).** `capsule setup` checks KVM, installs `incus`, `virtiofsd` and QEMU, adds you to the `incus-admin` group, and creates the storage pool `default` and the bridge `incusbr0` (10.77.0.0/24). It uses sudo and is safe to re-run. Then **log out and in** so the group applies, and check that `incus list` works without sudo. If Docker is installed, setup offers to add `"ip-forward-no-drop": true` to `/etc/docker/daemon.json` (keeping your other settings, with a backup in `daemon.json.capsule-bak`) and restart Docker. Without it Docker sets the iptables FORWARD policy to DROP, which cuts the VMs off. Restarting Docker stops running containers unless `live-restore` is on. Run non-interactively, setup only prints the fix.
 
-**Connect Tailscale (once, optional but recommended).** Without it, `capsule new` still creates VMs but does not put them on your tailnet.
+**Connect Tailscale (once, optional but recommended).** Without it, `capsule up` still creates VMs but does not put them on your tailnet.
 
 ```mermaid
 sequenceDiagram
@@ -113,10 +115,10 @@ sequenceDiagram
     You->>TS: merge it into the tailnet policy (by hand)
     You->>TS: create an OAuth client allowed to apply tag:cust-*
     You->>C: save the secret in ~/.config/capsule/tailscale-key (mode 600)
-    Note over C,TS: capsule new now joins each VM as tag:cust-NAME
+    Note over C,TS: capsule up now joins each VM as tag:cust-NAME
 ```
 
-1. **ACL.** `capsule acl` prints a policy fragment built from the VMs in your config. Merge it into your tailnet policy by hand; never paste it over your policy. It lets your own devices reach every VM (`acls`), lets members log in to them with Tailscale SSH as the VM user (`ssh`; OpenSSH is disabled in the VMs), lets you apply each `tag:cust-<name>` (`tagOwners`, not needed with an OAuth client allowed to apply `tag:cust-*`), and gives no rule that lets a `tag:cust-*` node reach anything, so VMs are isolated from each other and from your devices. Add `tcp:<port>` destinations if you restrict ports, and run `capsule acl` again when you add VMs. capsule only prints the policy: pushing it would need an API token and overwrite your whole policy.
+1. **ACL.** `capsule acl` prints a policy fragment for your existing VMs and the current project. Merge it into your tailnet policy by hand; never paste it over your policy. It lets your own devices reach every VM (`acls`), lets members log in to them with Tailscale SSH as the VM user (`ssh`; OpenSSH is disabled in the VMs), lets you apply each `tag:cust-<name>` (`tagOwners`, not needed with an OAuth client allowed to apply `tag:cust-*`), and gives no rule that lets a `tag:cust-*` node reach anything, so VMs cannot reach each other or your devices *over Tailscale* (the host's own network is another matter: see [Security model](#security-model-and-limitations)). Add `tcp:<port>` destinations if you restrict ports, and run `capsule acl` again when you add VMs. capsule only prints the policy: pushing it would need an API token and overwrite your whole policy.
 2. **Key.** Each VM joins with its own tag, so use an **OAuth client** allowed to apply `tag:cust-*` (a plain auth key can only apply the tags it was created with). Save its secret to `~/.config/capsule/tailscale-key` (mode 600) or export `$TS_AUTHKEY`.
 
 **Optional: tab completion.** Add `eval "$(capsule completion)"` to `~/.bashrc`, or to `~/.zshrc` after `compinit` (`capsule completion zsh` forces the shell).
@@ -125,25 +127,66 @@ sequenceDiagram
 
 ```bash
 capsule doctor           # checks the host and config, and prints the fix for every problem
-capsule new              # guided: name, size, folders to share; builds the VM in a few minutes
-capsule acme             # opens herdr in the VM
-ssh acme                 # from any device on your tailnet
+cd ~/code/acme
+capsule init             # writes a commented Capsulefile; edit it if you like
+capsule up               # builds the VM, a few minutes the first time
+capsule ssh              # you are in /capsule, which is ~/code/acme
 ```
 
-The first command you run writes a commented starter config to `~/.config/capsule.yml` (see [Configuration](#configuration)). Everything has a sensible default, so you can ignore it until you need something different.
+The first command that needs it also writes your personal config to `~/.config/capsule/config.yml` (see [Configuration](#configuration)).
 
 ## Usage
 
-### Create a VM
+### The Capsulefile
 
-```bash
-capsule new                       # guided: asks name, size and folders to share
-capsule new acme --size large     # one line (--size, or --cpu 2 --ram 4GiB --disk 60GiB)
-capsule up                        # create or start every VM listed under `vms:` in the config
-capsule add acme                  # record a VM you created with flags in the config
+`capsule init` creates one file and nothing else:
+
+```
+acme/
+├── Capsulefile      # commit it
+└── ... your project
 ```
 
-`capsule new` has no template: each VM is provisioned from scratch, so it is always current and nothing is cloned. It takes a few minutes and shows a live status line with the elapsed time and the current install step. VM names are lowercase letters, digits and dashes, and cannot be a capsule command (`ls`, `new`, `rm`, ...), because `capsule <name>` opens the VM.
+```yaml
+version: 2
+box: images:debian/13/cloud
+size: medium                  # or cpu: and ram:
+synced_folders:
+  - .:/capsule                # delete the line to share nothing
+forwarded_ports:
+  - 3000:3000                 # host:vm
+packages: [postgresql-client]
+mise: [node@22]
+run:
+  - cd /capsule && npm ci
+```
+
+Every command looks for the nearest Capsulefile in the current folder and above it. The VM is named after the folder (`acme`); if another VM already has that name, a short suffix is added.
+
+**Several machines.** Each entry starts from the settings above it. `up`, `halt`, `reload`, `provision`, `suspend`, `resume`, `destroy` and `status` act on all of them unless you name some; `ssh`, `port`, `snapshot` and `rebuild` need a name.
+
+```yaml
+size: small
+machines:
+  web: {forwarded_ports: [3000:3000]}
+  db: {packages: [postgresql]}
+```
+
+### Everyday commands
+
+```bash
+capsule up                  # create the VM if needed, start it, apply Capsulefile changes
+capsule ssh                 # a login shell in the project folder (or your `shell:`, such as herdr)
+capsule ssh -c "npm test"   # one command; its exit status is passed on
+capsule reload              # restart with the current Capsulefile: size, disk, folders, ports
+capsule provision           # install packages, mise tools and dotfiles, and run `run:` again
+capsule halt                # stop
+capsule status              # this project's VMs
+capsule global-status       # every VM; the names work from any folder: capsule ssh acme
+capsule destroy             # delete the VM and its data (asks; -f skips)
+```
+
+What the first `up` does:
 
 ```mermaid
 sequenceDiagram
@@ -151,218 +194,192 @@ sequenceDiagram
     participant C as capsule
     participant I as Incus
     participant V as VM
-    participant T as Tailscale
-    You->>C: capsule new acme
-    C->>C: merge config, validate, warn if RAM is tight
-    C->>I: create VM (limits, disk, cloud-init, mounts)
+    You->>C: capsule up
+    C->>C: merge and validate the settings
+    C->>You: ask about folders outside the project, and ports
+    C->>I: create the VM (size, disk, cloud-init, folders)
     I->>V: start
-    V->>V: cloud-init installs docker, node, mise, Claude Code, tailscale
-    C-->>You: live status line
-    C->>V: run the dotbot install (mounted dotfiles)
-    C->>V: mise use -g, one tool at a time
-    C->>V: your run: commands
-    C->>V: tailscale up with tag:cust-acme
-    V->>T: join the tailnet as acme
-    C-->>You: ready: ssh acme, capsule acme
+    V->>V: cloud-init: your user, docker, node, mise, Claude Code, Tailscale
+    C->>V: packages, dotfiles, mise tools, run: commands
+    C->>V: join Tailscale, if you have a key
+    C-->>You: ready, ports forwarded
 ```
 
-Before the long wait, `capsule new` checks for a Tailscale key and asks whether to continue without one. If the VM is not listed under `vms:` in your config it offers to add it, because `up` and `rebuild` build from the config, not from the flags you typed; `capsule add` does the same at any time (from the VM itself, or from `--size/--cpu/--ram/--disk`).
+Provisioning runs once. Later `up`s only start the VM, unless you add `--provision` (also on `reload`). Since `run:` commands can run again, write them so that repeating them is safe. If the first `up` fails or you interrupt it, the VM is kept and the next `up` provisions it again from the start; if cloud-init itself failed, `capsule destroy` and start over.
 
-Failures never leave you guessing: a failed mise tool or dotfiles run only warns (the VM is still usable); a failed or interrupted provisioning stops, keeps the half-built VM so you can inspect it (`incus exec acme -- bash`, log at `/var/log/cloud-init-output.log`) and tells you to `capsule rm acme` and retry.
-
-### Work in a VM
-
-```bash
-capsule acme                # open herdr in the VM. Starts it if stopped; offers to create it if it is in your config
-capsule acme ls -la         # run one command instead (same as: capsule shell acme ls -la)
-ssh acme                    # from any device on your tailnet (Tailscale SSH)
-capsule open acme 3000      # URLs of a dev server in the VM, plus the ssh -L line
-capsule ls                  # name, state, IP, CPU, RAM, last snapshot (also lists configured VMs not created yet)
-capsule start|stop|restart acme [globex ...]
-```
-
-herdr here is the terminal UI from herdr.dev, not a desktop app. It keeps its sessions on the VM, so they survive SSH drops: detach with `ctrl+b q`, reattach by running `capsule acme` again. If the shell program is missing in the VM (say its mise install failed), `capsule acme` opens bash and tells you why instead of failing.
+`suspend` pauses the VM but keeps its RAM in use. Use `halt` to free it.
 
 **What is inside a VM**
 
-| Part | How it gets there |
-|---|---|
-| User, docker, node, devcontainers CLI, mise, Claude Code, Tailscale | cloud-init, at creation |
-| `packages:` | apt, at creation |
-| `mise:` tools (lazygit, herdr, oh-my-pi by default) | `mise use -g`, **global** for the VM user. Per-project versions stay in each project's own `mise.toml`, which overrides the global one. A tool that fails to install only warns |
-| Dotfiles | your dotbot folder, mounted from the host (nothing is fetched or cloned), install script run once |
-| `run:` commands | once, as the VM user, last |
+| Part | Installed by | Repeated by `provision` |
+|---|---|---|
+| User, docker, node, devcontainers CLI, mise, Claude Code, Tailscale | cloud-init, at first boot | no |
+| `packages:` | apt | yes |
+| Dotfiles | your dotbot folder, synced from the host, and its install script | yes |
+| `mise:` tools | `mise use -g`, global for the VM user. A project's own `mise.toml` overrides them | yes |
+| `run:` commands | a login shell of the VM user, last | yes |
 
-**Mounts.** Nothing is shared by default, except the dotbot folder if you set `dotfiles`. List the folders you want under `mounts:`. Mounts are virtiofs devices, read-write unless you add `:ro`, and they survive `rebuild`.
+### Synced folders
 
-**Dotfiles.** `dotfiles` is the host path of your dotbot install script, for example `~/dotfiles/install`; there is no separate folder setting, the folder is found from where the script lives. `capsule new` mounts that folder into the VM from the host (nothing is fetched with git) and runs the script once, as the VM user, from inside it. The mount stays and dotbot's symlinks point into it, so editing your dotfiles on the host changes the VM immediately. Re-run the script by hand only when you add new links: `capsule acme 'cd ~/dotfiles && ./install'`. Arguments go after the path (`dotfiles: ~/dots/install -c my.conf.yaml`). If the folder already sits inside a folder you mount, no second mount is added; if the folder or script does not exist, `new` warns and skips dotfiles.
+`synced_folders` entries are `host:vm[:ro]`. Relative host paths start at the Capsulefile. They are live (virtiofs) and **writable from the VM** unless you add `:ro`.
 
-**mise and your dotfiles.** If your dotfiles manage mise's global config through a symlink into the mounted dotbot folder, `mise use -g` writes the tool list into that file, which then shows up as a change in your dotfiles repo.
+**Access outside the project is approved by you.** The Capsulefile is itself in a synced folder, so something running in the VM can edit it. Before capsule shares a folder outside the project or forwards a port that a Capsulefile asks for, it lists them and asks. Your answer is remembered on the VM, so you are only asked again when something is added. Links are followed first, so a link inside the project does not hide its target. In scripts, `--yes` accepts. Folders and ports in your personal config are not asked about.
 
-#### Ports and networking
+**Moving a project.** The VM is tied to the folder's path. If you move or rename the folder, the next `capsule up` in a terminal offers to link the old VM to it. A copy of a project gets its own VM.
 
-Every VM is its own Tailscale node, so two VMs can both listen on port 3000 and you normally forward nothing. Bind dev servers to `0.0.0.0` (not `127.0.0.1`) inside the VM.
+**Dotfiles.** `dotfiles`, in your personal config, is the host path of your dotbot install script, for example `~/dotfiles/install` (arguments may follow). Its folder is synced into the VM and the script runs from inside it, so editing your dotfiles on the host changes the VM at once. If the folder or script does not exist, capsule warns and skips it. If your dotfiles manage mise's global config through a symlink, `mise use -g` in a VM writes into your dotfiles repo.
+
+### Ports and networking
+
+Servers in the VM must listen on `0.0.0.0`, not `127.0.0.1`.
 
 | Need | How |
 |---|---|
-| Open a dev server from any of your devices | `http://acme:3000` (MagicDNS name of the VM; `capsule open acme 3000` prints it). The ACL must allow the port if you restrict ports |
-| Use it as `localhost:3000` (OAuth callbacks, localhost-only apps) | On another machine: `ssh -L 3000:localhost:3000 acme` (`capsule open` prints it). On the host itself: `capsule open acme 3000 --forward`, undone with `--unforward` |
-| HTTPS inside the tailnet | in the VM: `tailscale serve --bg 3000` |
-| Public URL (demo, webhook) | in the VM: `tailscale funnel 3000`. Needs the `funnel` node attribute in the ACL; keep it off by default and grant it per tag |
-| From the host itself | `curl http://<ip>:3000`, using the IPv4 from `capsule ls` (bridge `incusbr0`) |
-| Fixed port on the host's LAN | `incus config device add acme web proxy listen=tcp:0.0.0.0:8080 connect=tcp:127.0.0.1:3000`. Avoid it: it exposes the port to the whole LAN |
+| `localhost:3000` on the host | `forwarded_ports: [3000:3000]`, then `capsule reload`. `capsule port` lists them |
+| From the host without forwarding | the VM's address, shown by `capsule status` |
+| From your other devices | `http://acme:3000` over Tailscale, or `ssh -L 3000:localhost:3000 acme` |
+| On the host's LAN | `forwarded_ports: ["0.0.0.0:3000:3000"]`. Avoid it: everyone on the network can connect |
+| HTTPS or a public URL | in the VM: `tailscale serve --bg 3000`, or `tailscale funnel 3000` (needs the `funnel` attribute in the ACL) |
 
-### Snapshots, rebuilds and cleanup
+Forwards listen on `127.0.0.1` unless you give an address, and use systemd user sockets. They need no root, so host ports below 1024 do not work. They last as long as your login session: after a reboot or a full logout, `capsule up` opens them again. A port that is already in use only gives a warning.
+
+### Snapshots and rebuilds
 
 ```bash
-capsule snap acme         # snapshot before something risky (default name: pre-ai); replaces one of the same name
-capsule snaps acme        # list snapshots
-capsule restore acme      # roll back (asks first)
-capsule rebuild acme      # recreate from the current config; the old VM is kept, stopped, as acme-prev
-capsule rm acme           # delete the VM and all its data; shows what is lost, asks you to type the name (-y skips)
+capsule snapshot save before-upgrade
+capsule snapshot list
+capsule snapshot restore before-upgrade    # asks first
+capsule snapshot delete before-upgrade
+capsule rebuild                            # start over from the Capsulefile
 ```
 
-Snapshots cover the VM disk only, not mounted host folders (use git for those), and they live on the same disk as the VM, so they are not backups. Back up important VMs with `incus export acme acme.tar.gz`.
+In a project with several machines, put the machine first: `capsule snapshot save web before-upgrade`. Snapshots cover the VM's disk and settings, not synced folders (use git for those). They live on the same disk as the VM, so they are not backups: `incus export acme acme.tar.gz` makes one.
 
-`rebuild` is how config changes (a new tool, more RAM, different mounts) reach an existing VM. Mounted folders are untouched.
+`rebuild` creates a fresh VM and keeps the old one, stopped, as `acme-prev`. If it fails, the old VM is put back. You need it to change `box` or `user`, or to shrink the disk; `reload` and `provision` handle everything else. Removing a package or a tool from the file does not uninstall it.
 
-```mermaid
-flowchart TD
-    A["capsule rebuild acme"] --> B["stop acme"]
-    B --> C["rename acme to acme-prev"]
-    C --> D["create a fresh acme<br/>from the current config"]
-    D --> E{"worked?"}
-    E -->|"yes"| F["copy what you need from acme-prev,<br/>then capsule rm acme-prev"]
-    E -->|"no"| G["capsule rm acme, then<br/>incus rename acme-prev acme"]
-```
-
-It builds from the config, so a VM you created with flags and never listed under `vms:` comes back with the defaults; `rebuild` says so and shows any size change before asking (record it first with `capsule add acme`). It needs room for two disks until you delete the old one, and the new VM is a new Tailscale node, so remove the old node in the admin console. After `rm`, remove the VM's node there too.
-
-**Capacity.** Each VM has a fixed RAM ceiling (8 GiB for `medium`). `capsule new` and `capsule doctor` warn when running VMs would exceed host RAM minus 4 GiB; nothing blocks. On a 24 GB host that is, for example, two `medium` VMs plus a `small`; use `size: small` and stop VMs you are not using. Check disk with `df -h /var/lib/incus`.
-
-**Maintenance.** Tools are installed once, at creation, at the versions current then. Update a VM by running the changes inside it, or rebuild it.
+**Capacity.** Each VM has a fixed RAM ceiling (8 GiB for `medium`). capsule warns when running VMs would exceed host RAM minus 4 GiB; nothing blocks.
 
 ### Working with AI agents
 
-Claude Code is preinstalled in every VM and herdr comes from the default `mise:` list. Log in to Claude Code once per VM (`claude`). Run agents inside the VM, never on the host.
+Claude Code is preinstalled in every VM. Log in once per VM (`claude`), and run agents there, never on the host.
 
 ```mermaid
 flowchart LR
-    A["capsule snap acme"] --> B["capsule acme<br/>run the agent in herdr"]
+    A["capsule snapshot save pre-ai"] --> B["capsule ssh<br/>run the agent"]
     B --> C{"went wrong?"}
-    C -->|"yes"| D["capsule restore acme"]
-    C -->|"no"| E["review and commit<br/>(the agent's git changes live in mounted folders)"]
+    C -->|"yes"| D["capsule snapshot restore pre-ai"]
+    C -->|"no"| E["review and commit<br/>(changes are in the synced folder)"]
 ```
 
-- **Snapshot first.** `capsule snap acme` before a risky run; `capsule restore acme` rolls the VM back. Mounted folders are not rolled back.
+- **Worktrees.** Each git worktree is its own folder, so `capsule up` in it creates a separate VM.
 - **Git credentials.** Use per-repo deploy keys or fine-grained tokens created inside the VM. Do not forward your ssh-agent into it.
-- **Isolation.** A VM cannot reach other VMs or your devices (ACL). It can change any folder you mounted into it, so mount only the customer's own folder.
+- **Read approval questions.** If capsule asks for access you did not add, something in the VM edited the Capsulefile.
+
+## Coming from Vagrant
+
+| Vagrant | capsule |
+|---|---|
+| `Vagrantfile` (Ruby) | `Capsulefile` (YAML) |
+| `~/.vagrant.d/Vagrantfile` | `~/.config/capsule/config.yml` |
+| `.vagrant/` | nothing: the link is stored on the Incus VM |
+| `/vagrant` | `/capsule` |
+| `config.vm.box` | `box:`, any [Incus image](https://images.linuxcontainers.org) that is a cloud variant of Debian or a derivative |
+| `config.vm.synced_folder`, `network "forwarded_port"` | `synced_folders:`, `forwarded_ports:` |
+| `config.vm.provision "shell"` | `run:`, as the VM user (who has sudo) |
+| `config.vm.define` | `machines:` |
+| `vagrant ssh` with a key | `incus exec`; no key and no SSH server. `ssh-config` is for Tailscale SSH |
+| `suspend` saves RAM to disk | `suspend` keeps it in RAM |
+| `box`, `plugin`, `cloud`, `package`, `--provider` | not available |
+
+## Coming from capsule 0.1
+
+Version 0.2 is a clean break. `~/.config/capsule.yml` is no longer read or changed: copy what you need from `defaults:` to the top level of `~/.config/capsule/config.yml`, and give each entry of `vms:` a Capsulefile in its project folder. `mounts` is now `synced_folders` and `image` is `box`. `capsule ssh` opens a login shell; add `shell: herdr` to your personal config to keep herdr. VMs made with 0.1 appear in `global-status` and accept `ssh`, `halt` and `destroy` by name, but cannot be linked to a Capsulefile. An old command, such as `capsule new`, tells you its new name.
 
 ## Configuration
 
-The config is optional: with no file, built-in defaults apply. The first time you run any `capsule` command it writes `$XDG_CONFIG_HOME/capsule.yml` (normally `~/.config/capsule.yml`; `$CAPSULE_CONFIG` overrides the whole path), filled with your detected user and a sensible starting point. Open it with `capsule edit`; `capsule config acme` shows what a VM will actually get.
+The same settings can go in two files:
+
+- **`Capsulefile`**, in the project and committed: what the project needs.
+- **`~/.config/capsule/config.yml`**, yours: what you want in every VM. The first run writes it with your user and a few tools.
 
 ```yaml
-version: 1                 # config format; if a newer capsule changes it, you are told how to upgrade
-
-defaults:                  # applies to every VM
-  size: medium             # small = 2 CPU/4GiB, medium = 4/8GiB, large = 8/16GiB. Or set cpu: and ram: yourself
-  disk: 40GiB
-  user: you:1000:1000      # name:uid:gid, detected from the user running capsule
-  # dotfiles: ~/dotfiles/install   # your dotbot install script; its folder is mounted live and the script run once
-  packages: [neovim, tig, btop]    # extra apt packages, added to the built-in ones
-  mise:                            # tools installed globally in each VM (mise use -g); name@version, latest by default
-    - lazygit@latest
-    - herdr@latest                 # the default `shell`: keep it here, or change `shell:`
-    - github:can1357/oh-my-pi@latest  # oh-my-pi (the `omp` command); no mise short name, so the github: backend
-
-  # Everything below is optional and commented out in the generated file:
-  # mounts:                # host folders shared into every VM (none by default)
-  #   - ~/Code                              # same path in the VM (~ is the VM user's home there)
-  #   - ~/Projects
-  #   - ~/Docs:/mnt/docs:ro                 # src:dest[:ro]
-  # tailscale: {key_file: ~/.config/capsule/tailscale-key, tag: "tag:cust-{name}"}   # or `tailscale: null`
-  # run: ["npm i -g pnpm"]                  # commands run once in each new VM, as the VM user, after the mise tools
-  # shell: herdr                            # what `capsule <vm>` runs
-  # image: images:debian/13/cloud
-
-vms:                       # one entry per customer VM; `capsule up` creates them all
-  acme:
-    size: small
-  globex:
-    mounts: [~/Code/globex]        # only this customer's code
-    packages: [postgresql-client]
-    mise: [node@22, python@3.13]   # added to the defaults
-  initech:
-    size: large
-    user: dev:1000:1000
+# ~/.config/capsule/config.yml
+version: 2
+user: you:1000:1000
+packages: [neovim, tig, btop]
+mise: [lazygit@latest, herdr@latest]
+shell: herdr
+dotfiles: ~/dotfiles/install
+# tailscale: null
 ```
 
 ```mermaid
 flowchart LR
-    A["Built-in<br/>defaults"] --> B["defaults:<br/>in capsule.yml"]
-    B --> C["vms.NAME:<br/>in capsule.yml"]
-    C --> D["Command-line flags<br/>--size --cpu --ram --disk"]
-    D --> E["Effective settings<br/>capsule config NAME"]
+    A["Built-in<br/>defaults"] --> B["config.yml<br/>yours"]
+    B --> C["Capsulefile"]
+    C --> D["machines.NAME:<br/>in the Capsulefile"]
+    D --> E["Effective settings<br/>capsule config"]
 ```
 
 ### Settings reference
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `version` | `1` | Config format version. A missing key means 1. A config from a newer format makes capsule stop and tell you to upgrade |
+| `version` | `2` | Config format version, in either file. A newer format makes capsule stop and tell you to upgrade |
+| `box` | `images:debian/13/cloud` | Incus image the VM is created from |
 | `size` | `medium` | Preset for CPU and RAM: `small` 2 CPU/4 GiB, `medium` 4/8 GiB, `large` 8/16 GiB. An explicit `cpu` or `ram` in the same place wins |
 | `cpu`, `ram` (alias `memory`) | 4, `8GiB` | Fixed ceilings. A bare number for `ram` means GiB |
 | `disk` | `40GiB` | Root disk size |
-| `user` | you (`name:uid:gid`) | VM user. `dev`, `dev:1500` and `dev:1500:1500` also work; missing ids default to yours |
-| `mounts` | none | Host folders shared read-write into the VM, as `~/Code`, `src:dest[:ro]` or `{source, path, readonly}` |
-| `dotfiles` | none | Host path of your dotbot install script (arguments allowed). The folder is whatever contains the script: it is mounted into the VM and the script run once. `null` skips |
+| `synced_folders` | none (`init` writes `.:/capsule`) | Folders shared with the VM: `src`, `src:dest[:ro]` or `{source, path, readonly}` |
+| `forwarded_ports` | none | `3000`, `host:guest`, `address:host:guest` or `{guest, host, host_ip}` |
 | `packages` | `[]` | Extra apt packages, added to the built-in ones (git, docker.io, build-essential, curl, jq, nodejs, npm) |
 | `mise` | `[]` | Tools installed globally with `mise use -g`, as `tool@version` (bare name means `latest`) |
-| `run` | `[]` | Shell commands run once as the VM user, after the mise tools |
-| `tailscale` | `key_file` + `tag` | Key location and tag template (`{name}` is the VM name). `null` skips |
-| `shell` | `herdr` | What `capsule <vm>` runs |
-| `image` | `images:debian/13/cloud` | Base image |
+| `run` | `[]` | Shell commands run as the VM user, last, each time the VM is provisioned |
+| `shell` | login shell | What `capsule ssh` runs, for example `herdr`. If it is missing in the VM, bash opens instead |
+| `machines` | one, `default` | Capsulefile only: machine names mapped to their own settings |
+| `user` | you (`name:uid:gid`) | **Personal config only.** `dev`, `dev:1500` and `dev:1500:1500` also work |
+| `dotfiles` | none | **Personal config only.** Host path of your dotbot install script |
+| `tailscale` | `key_file` + `tag` | **Personal config only**, except that a Capsulefile may say `tailscale: null`. `{name}` in the tag is the VM name |
 
 **Rules that keep it predictable**
 
-- **Layers:** mappings (`user`, `dotfiles`, `tailscale`) merge key by key. `packages`, `mise` and `run` add up (defaults first, then the VM's; for `mise`, a tool listed again replaces the earlier version, so `lazygit@0.44.1` on a VM overrides the default `lazygit@latest`). `mounts` and other scalars replace.
-- **Typos are errors:** `cpuu: 2` fails with "did you mean cpu?". A bad setting never silently falls back to a default.
-- **Paths:** `~` and `$VARS` in host paths (mount `source`, the `dotfiles` script, `key_file`) mean your host; in a mount `path`, `~` is the VM user's home.
-- **Applied at creation:** editing the config affects new VMs; apply it to an existing VM with [`capsule rebuild`](#snapshots-rebuilds-and-cleanup).
-- **Comments survive:** `capsule add` appends a one-line entry under `vms:` and leaves the rest of the file alone.
+- **Layers:** `user` and `tailscale` merge key by key. `packages`, `mise`, `run`, `synced_folders` and `forwarded_ports` add up; a later layer replaces an earlier entry for the same mise tool, VM path or host port. Everything else is replaced.
+- **Typos are errors:** `cpuu: 2` fails with "did you mean cpu?".
+- **Paths:** `~` and `$VARS` in host paths mean your host; in a VM path, `~` is the VM user's home.
+- **When changes apply:** `reload` for size, disk, folders and ports; `provision` for packages, tools, dotfiles and `run`; `rebuild` for `box` and `user`. A disk can only grow.
 
 ### Environment variables
 
 | Variable | Effect |
 |---|---|
-| `XDG_CONFIG_HOME` | Where the config lives: `$XDG_CONFIG_HOME/capsule.yml` (default `~/.config/capsule.yml`) and the default Tailscale key `$XDG_CONFIG_HOME/capsule/tailscale-key` |
-| `CAPSULE_CONFIG` | Full path of the config file, overriding the above |
+| `XDG_CONFIG_HOME` | Where your config and Tailscale key live: `$XDG_CONFIG_HOME/capsule/` (default `~/.config/capsule/`) |
+| `CAPSULE_CONFIG` | Full path of your personal config, overriding the above |
 | `TS_AUTHKEY` | Tailscale key to use instead of the key file |
-| `VISUAL`, `EDITOR` | Editor for `capsule edit` (falls back to `nano`) |
 
 ## Command reference
 
 | Command | What it does |
 |---|---|
-| `capsule <vm>` | Open the shell command (herdr) in the VM; start it, or create it if it is defined in the config |
-| `capsule new [vm]` | Create a VM; with no name it asks. `--size small\|medium\|large`, `--cpu`, `--ram`, `--disk` |
-| `capsule up [vm...]` | Create or start the VMs defined under `vms:` |
-| `capsule add <vm>` | Record a VM under `vms:` in the config, keeping the file's comments: from the VM itself (limits, disk, mounts, user) or from `--size/--cpu/--ram/--disk` |
-| `capsule ls` | List VMs with state, IP, CPU, RAM and last snapshot |
-| `capsule open <vm> [port]` | Print the URLs of a dev server and the `ssh -L` command (`--browser` opens it; `--forward` / `--unforward` map the port to the host's localhost) |
-| `capsule start\|stop\|restart <vm...>` | Power |
-| `capsule shell <vm> [cmd...]` | Run a command in the VM instead of the shell |
-| `capsule snap <vm> [name]` / `snaps <vm>` / `restore <vm> [name]` | Snapshot, list, roll back |
-| `capsule rebuild <vm>` | Recreate from the current config, keeping the old VM as `<vm>-prev` |
-| `capsule rm <vm>` | Delete a VM and its data |
-| `capsule doctor` | Check host, config and VMs, with a fix for each problem |
-| `capsule config [vm]` / `edit` | Show the effective settings / edit the config file |
-| `capsule setup` | One-time host setup |
+| `capsule init [box]` | Write a Capsulefile here. `-m/--minimal` leaves out the comments, `-f/--force` replaces an existing one |
+| `capsule up [machine...]` | Create, start and provision. `--provision` provisions again, `-y/--yes` approves host access |
+| `capsule ssh [machine] [-c cmd]` | Open a shell, or run one command |
+| `capsule halt [machine...]` | Stop. `-f/--force` pulls the plug |
+| `capsule reload [machine...]` | Restart and apply the Capsulefile. `--provision`, `-y/--yes` |
+| `capsule provision [machine...]` | Provision a running VM again |
+| `capsule suspend\|resume [machine...]` | Pause and continue |
+| `capsule destroy [machine...]` | Delete the VM and its data. `-f/--force` does not ask |
+| `capsule rebuild [machine]` | Start over, keeping the old VM as `<vm>-prev`. `-y/--yes` |
+| `capsule status [machine...]` / `global-status` | This project's VMs / every VM |
+| `capsule snapshot save\|restore\|delete [machine] <name>` | Snapshots. `save -f` replaces, `restore -y` does not ask |
+| `capsule snapshot list [machine]` | List snapshots |
+| `capsule port [machine]` | Forwarded ports and the VM's address |
+| `capsule ssh-config [machine]` | An OpenSSH `Host` block, for Tailscale SSH |
+| `capsule validate` / `config [machine]` | Check the Capsulefile / show the effective settings |
+| `capsule setup` / `doctor` | One-time host setup / check host and config |
 | `capsule acl` | Print the Tailscale policy for your VMs |
-| `capsule completion [bash\|zsh]` | Print a tab-completion script (shell detected from `$SHELL`) |
+| `capsule completion [bash\|zsh]` | Print a tab-completion script |
 
-A typo like `capsule lss` suggests the closest command or VM name, and `capsule <command> --help` prints the command list.
+`[machine]` is a machine of the current Capsulefile or any name from `capsule global-status`. `capsule <command> --help` prints the command list.
 
 ## Troubleshooting
 
@@ -372,12 +389,17 @@ Start with `capsule doctor`.
 |---|---|
 | "do not run capsule as root" | Run it as your normal user. It calls sudo itself where needed (`capsule setup`) |
 | "cannot talk to incus" | You are not in the `incus-admin` group yet: log out and in after `capsule setup` |
-| `new` fails at "provisioning failed" | Read the log: `incus exec <name> -- cat /var/log/cloud-init-output.log`. Usually a package name or a curl-piped installer. Fix it in `src/capsule/cloudinit.py` (`user_data`), `capsule rm <name>` and retry |
+| `up` fails at "provisioning failed" | cloud-init failed. Read the log: `incus exec <vm> -- cat /var/log/cloud-init-output.log`. Usually no network (next rows) or a download that failed. Then `capsule destroy` and `capsule up` |
+| "QEMU is missing" | Ubuntu's and Debian's `incus` packages do not install QEMU. Run `capsule setup` again: it adds it and restarts Incus |
+| "confirmation needed" in a script | The Capsulefile asks for a folder outside the project or a port. Check it, then pass `--yes` |
+| `localhost:3000` refuses the connection | The server must listen on `0.0.0.0` in the VM. After a logout or reboot, run `capsule up` again. `capsule port` lists the forwards |
+| `up` offers no link after moving a project | It only asks in a terminal, and when the old folder is gone and has the same name or parent folder |
+| "cannot reach the internet" | The VM is up but cut off, usually by a firewall policy Docker set. Run `capsule setup`, then `capsule destroy` and `capsule up` |
 | A mise tool "could not be installed" | The name is not in mise's registry (`mise registry <name>`) or the download failed. Use a backend such as `github:owner/repo@latest`; the VM works without it |
-| VM has no network or no IPv4 in `ls` | Docker on the host sets the iptables FORWARD policy to DROP. Run `capsule setup` (it sets `ip-forward-no-drop` in `/etc/docker/daemon.json` and restarts Docker); `capsule doctor` checks it. Docker older than 28 lacks that option: upgrade it |
-| Mounted files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, the gid collides with a system group in the image (host ids below 1000, such as 20 (dialout); `capsule new` and `doctor` warn: set `user.uid` and `user.gid` to 1000), or the mount is missing. Compare `id` on the host with `capsule config acme` and `incus config device show acme` |
-| `ssh acme` fails | The VM is stopped or not on the tailnet. Start it, check `tailscale status` in the VM and the ACL `ssh` rule. Fallback that needs no Tailscale: `capsule acme` |
-| `new` warned "not on your tailnet" | No Tailscale key. Set `tailscale.key_file` or `$TS_AUTHKEY`, then run in the VM `tailscale up --ssh --advertise-tags=tag:cust-acme --auth-key=...` |
+| VM has no network or no IPv4 in `status` | Docker on the host sets the iptables FORWARD policy to DROP. Run `capsule setup` (it sets `ip-forward-no-drop` in `/etc/docker/daemon.json` and restarts Docker); `capsule doctor` checks it. Docker older than 28 lacks that option: upgrade it |
+| Synced files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, or the gid collides with a system group in the image (host ids below 1000). Set `user` to `name:1000:1000` in your config and `capsule rebuild` |
+| `ssh acme` fails | The VM is stopped or not on the tailnet. Check `tailscale status` in the VM and the ACL `ssh` rule. `capsule ssh` needs no Tailscale |
+| "not on your tailnet" | No Tailscale key. Add it (see [Installation](#installation)), then `capsule provision` |
 | "config format version N, but this capsule understands up to M" | The config was written by a newer capsule: `uv tool upgrade capsule-vm` |
 
 ## Security model and limitations
@@ -386,34 +408,37 @@ Designed for one person's own machine, not a multi-tenant system. What it does a
 
 | Isolated | Not isolated |
 |---|---|
-| Ports and services: each VM has its own network stack and Tailscale node | **Whatever you mount is read-write in that VM** (unless `:ro`), including your dotbot folder. If you mount all of `~/Code`, any VM, or an agent in it, can read or change every customer's code. Snapshots do not protect mounted folders, so use git |
+| Ports and services: each VM has its own network stack | **A synced folder is writable from the VM** (unless `:ro`), including the project, its Capsulefile and your dotbot folder. Code in it that you run on the host, such as git hooks, build scripts or dotfiles, runs with your rights. Snapshots do not protect it, so use git |
 | Kernel and processes: VMs, not containers | **Claude Code credentials live inside each VM.** Compromise of a VM exposes its login |
-| Customer VMs cannot reach each other or your devices, if the ACL is applied as `capsule acl` prints it | The host's root user can read all VM disks and memory (acceptable on your own machine) |
+| Over Tailscale, VMs cannot reach each other or your devices, if the ACL is applied as `capsule acl` prints it | **On the Incus bridge, VMs can reach each other**, also across projects, and services on the host that listen on all addresses (such as sshd), and your local network. Protect those with passwords or a firewall |
+| | The host's root user can read all VM disks and memory (acceptable on your own machine) |
 | | Installers for mise, Claude Code and Tailscale are curl-piped, and mise tools are downloaded from their upstream releases, without a checksum |
 
-Nothing is shared by default. Prefer one folder per customer (`mounts: [~/Code/acme]` under that VM) over mounting all of `~/Code`; add `:ro` for folders a VM should only read. To drop one mount from an existing VM: `incus config device remove acme <device>` (list them with `incus config device show acme`).
+**Approvals.** capsule asks before a Capsulefile gets a folder outside the project or a port (see [Synced folders](#synced-folders)), checked on `up` from stopped, `reload` and `rebuild`. The check does not run if you start a VM with `incus start` or Incus restarts it after a reboot: if the source of a synced *subfolder* was replaced by a link in the meantime, Incus follows it. Sharing only `.` avoids this. A Capsulefile cannot set `user`, `dotfiles` or a Tailscale key. Its `run:` commands execute in the VM, never on the host.
 
-**Other limitations.** RAM and disk are fixed per VM (full disks, no copy-on-write on the default `dir` pool). With Docker on the host, `ip-forward-no-drop` leaves the FORWARD policy at ACCEPT, as on a host without Docker: the host routes between its interfaces (Docker still blocks unpublished container ports with its own rules). If the host sleeps or loses power, every VM is unreachable (handle sleep in your host's power settings; herdr sessions survive reconnects). capsule manages no secrets: the Tailscale key comes from a file or `$TS_AUTHKEY`, and you log in to Claude Code inside each VM.
+**Other limitations.** RAM and disk are fixed per VM (full disks, no copy-on-write on the default `dir` pool). With Docker on the host, `ip-forward-no-drop` leaves the FORWARD policy at ACCEPT, as on a host without Docker: the host routes between its interfaces (Docker still blocks unpublished container ports with its own rules). If the host sleeps or loses power, every VM is unreachable (handle sleep in your host's power settings; sessions survive reconnects). capsule manages no secrets: the Tailscale key comes from a file or `$TS_AUTHKEY`, and you log in to Claude Code inside each VM.
 
 ## Updating and uninstalling
 
-- **Update capsule:** `uv tool upgrade capsule-vm` (or `uv tool install --reinstall .` from a clone). Running VMs are not affected; new VMs and rebuilds use the new code.
-- **Remove one VM:** `capsule rm acme`, then remove its node in the Tailscale admin console.
-- **Remove capsule:** `uv tool uninstall capsule-vm`. Your config (`~/.config/capsule.yml`) and your VMs stay until you delete them.
-- **Undo the host setup:** `sudo gpasswd -d "$USER" incus-admin`, then reboot. To remove Incus entirely: delete the VMs first (`capsule rm ...`), then `sudo apt remove incus`.
+- **Update capsule:** `uv tool upgrade capsule-vm` (or `uv tool install --reinstall .` from a clone). Existing VMs are not affected.
+- **Remove one VM:** `capsule destroy acme`, then remove its node in the Tailscale admin console.
+- **Remove capsule:** `uv tool uninstall capsule-vm`. Your config (`~/.config/capsule/`), Capsulefiles and your VMs stay until you delete them.
+- **Undo the host setup:** `sudo gpasswd -d "$USER" incus-admin`, then reboot. To remove Incus entirely: delete the VMs first (`capsule destroy ...`), then `sudo apt remove incus`.
 
 ## Project status
 
-Early (0.1): unit-tested, not yet verified end to end on real hardware. If you try it first, this is the path and the likely failure points:
+Early (0.2). Tried end to end with real VMs on Pop!_OS 24.04, Incus 6.0 and Docker 29: `setup`, provisioning with the starter tools and a dotfiles folder, synced folders and their ownership, the approval question, `ssh`, `forwarded_ports`, `reload` with a new size and disk, `snapshot`, `suspend`, `rebuild`, several machines, and moving a project. **Not verified:** Tailscale, other hosts, and a real dotbot repository. The path to check a host:
 
-1. Install, `capsule setup`, log out and in.
-2. Tailscale: OAuth client in `~/.config/capsule/tailscale-key` (`chmod 600`), merge the output of `capsule acl`.
-3. `capsule doctor`, then `capsule new pilot`. Likely failure points: cloud-init (a package or installer URL), the gid created with `bootcmd`, the dotbot run, a mise tool.
-4. From another device `ssh pilot`; run `claude` once to log in.
+1. Install, `capsule setup`, log out and in, `capsule doctor`.
+2. In an empty folder: `capsule init`, uncomment `forwarded_ports`, `capsule up`. Likely failure points: cloud-init (a package or installer URL), the gid created with `bootcmd`, the dotbot run, a mise tool.
+3. `capsule ssh`: you should be in `/capsule`, Ctrl-C and job control should work, and `docker run hello-world`, `mise --version`, `devcontainer --version` and `claude --version` too. A file you create there should appear on the host with your ownership.
+4. Run `python3 -m http.server 3000` in the VM and open `localhost:3000` on the host.
+5. `capsule halt`, `up`, `reload` with a larger `size` and `disk`, `snapshot save` and `restore`, `suspend` and `resume`, `rebuild`, `destroy`.
+6. Tailscale, if you use it: the key in `~/.config/capsule/tailscale-key` (`chmod 600`), the output of `capsule acl` merged, then `ssh` to the VM from another device.
 
-It works when `ssh pilot` works from a second device; `docker run hello-world`, `mise --version`, `devcontainer --version`, `claude --version`, `herdr --version` and `omp --version` work inside; two VMs can both bind port 3000; and a mounted folder is visible and writable with the right ownership. With Docker on the host: after `capsule setup` and a reboot, VMs still get an IPv4 address and reach the internet, and `docker run --rm alpine ping -c1 1.1.1.1` works on the host.
+With Docker on the host: after `capsule setup` and a reboot, VMs still get an IPv4 address and reach the internet, and `docker run --rm alpine ping -c1 1.1.1.1` works on the host.
 
-**Not yet verified:** `capsule setup` on Debian 13 and Ubuntu 24.04+ hosts (only their package names were checked: `incus`, `virtiofsd` and `cpu-checker` exist in their repositories), that `herdr machine add <vm>` (one window across all VMs, over Tailscale SSH) works, and that `incus list -f json` returns `snapshots` (the last-snapshot column). **Possible hardening:** pin or checksum the downloaded installers.
+**Also not verified:** `capsule setup` on Debian 13 and Ubuntu 24.04+ hosts (only their package names were checked: `incus`, `virtiofsd` and `cpu-checker` exist in their repositories), and that `herdr machine add <vm>` (one window across all VMs, over Tailscale SSH) works. **Possible hardening:** pin or checksum the downloaded installers.
 
 ## Contributing
 

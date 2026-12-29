@@ -1,7 +1,7 @@
 [project]
 name = "capsule-vm"
-version = "0.1.0"
-description = "One Incus VM per project: a friendly CLI configured by a single YAML file"
+version = "0.2.0"
+description = "A lightweight Vagrant for Incus: one VM per project, described by a Capsulefile"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import difflib
 import json
+import shlex
 import subprocess
 import time
 from typing import Any
 
-from capsule.config import resolve
+import yaml
+
 from capsule.errors import die
-from capsule.typedefs import Settings
 
 
 def incus(*args: object, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess[str]:
@@ -20,42 +20,28 @@ def incus(*args: object, check: bool = True, capture: bool = False) -> subproces
     return r
 
 
-def exists(vm: str) -> bool:
-    return incus("info", vm, check=False, capture=True).returncode == 0
-
-
 def instances() -> list[dict[str, Any]]:
     return json.loads(incus("list", "-f", "json", capture=True).stdout or "[]")
 
 
-def need_vm(vm: str) -> None:
-    if exists(vm):
-        return
-    names = [i["name"] for i in instances()]
-    close = difflib.get_close_matches(vm, names, 1)
-    die(
-        f"no VM named '{vm}'",
-        f"did you mean '{close[0]}'?" if close else "see `capsule ls`, or create it: capsule new " + vm,
-    )
-
-
-def is_running(vm: str) -> bool:
-    return incus("list", vm, "-f", "csv", "-c", "s", capture=True).stdout.strip() == "RUNNING"
-
-
-def vm_user(vm: str) -> str:
-    r = incus("config", "get", vm, "user.capsule.user", capture=True, check=False)
-    return r.stdout.strip() or resolve(vm)["user"]["name"]
+def runs_vms() -> bool:
+    """Whether the Incus server found QEMU when it started; without it, it only runs containers."""
+    info = yaml.safe_load(incus("info", capture=True).stdout) or {}
+    return "qemu" in str((info.get("environment") or {}).get("driver", ""))
 
 
 def vm_ip(i: dict[str, Any]) -> str | None:
+    """The VM's address on the Incus bridge, not that of a Docker bridge or Tailscale inside it."""
     nets = (i.get("state") or {}).get("network") or {}
+    mac = (i.get("config") or {}).get("volatile.eth0.hwaddr")
+    nics = [v for v in nets.values() if mac and v.get("hwaddr") == mac] or [
+        v for n, v in nets.items() if not n.startswith(("lo", "docker", "br-", "veth", "tailscale"))
+    ]
     return next(
         (
             x["address"]
-            for n, v in nets.items()
-            if n != "tailscale0"
-            for x in v["addresses"]
+            for v in nics
+            for x in v.get("addresses") or []
             if x["family"] == "inet" and x["scope"] == "global"
         ),
         None,
@@ -70,15 +56,10 @@ def wait_agent(vm: str) -> None:
     die(f"{vm} did not become ready in time", f"check: incus info {vm}")
 
 
-def as_user(vm: str, c: Settings, cmd: str, cwd: str | None = None) -> subprocess.CompletedProcess[str]:
-    args = [
-        "exec",
-        vm,
-        "--user",
-        str(c["user"]["uid"]),
-        "--group",
-        str(c["user"]["gid"]),
-        "--env",
-        f"HOME={c['home']}",
-    ] + (["--cwd", cwd] if cwd else [])
-    return incus(*args, "--", "bash", "-lc", cmd, check=False)
+def as_user(vm: str, user: str, cmd: str) -> subprocess.CompletedProcess[str]:
+    """Run a command line in a login shell of the VM user (so with its groups, docker included)."""
+    return incus("exec", vm, "--", "su", "-l", user, "-c", cmd, check=False)
+
+
+def in_folder(path: str, cmd: str) -> str:
+    return f"cd {shlex.quote(path)} && {cmd}"

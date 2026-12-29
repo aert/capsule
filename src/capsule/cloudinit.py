@@ -1,4 +1,6 @@
-"""Generation of the cloud-init user-data that provisions a VM at first boot."""
+"""Generation of the cloud-init user-data that prepares a VM at first boot: its user and the base tools.
+
+What the config lists (packages, mise, run) is installed by `provision`, which can run again later."""
 
 from __future__ import annotations
 
@@ -14,8 +16,8 @@ from capsule.typedefs import Settings
 def user_data(c: Settings) -> str:
     u, home = c["user"]["name"], c["home"]
     run, seen = [], set()
-    # Mount points: create only the parents (owned by the user inside the home), never the mounted folder itself.
-    for m in c["mounts"]:
+    # Synced folders: create only the parents (owned by the user inside the home), never the folder itself.
+    for m in c["synced_folders"]:
         for a in reversed(Path(m["path"]).parents):
             s = str(a)
             if s in seen or s == "/" or s == home or a in Path(home).parents:
@@ -35,7 +37,7 @@ def user_data(c: Settings) -> str:
         su("curl -fsSL https://mise.run | sh"),
         su("curl -fsSL https://claude.ai/install.sh | bash"),
         f"install -d -o {u} -g {u} {home}/.claude",  # herdr's Claude integration writes hooks here
-        "curl -fsSL https://tailscale.com/install.sh | sh",  # installed here, enrolled by `capsule new`
+        "curl -fsSL https://tailscale.com/install.sh | sh",  # installed here, enrolled by `provision`
         "systemctl enable docker tailscaled",
         "systemctl disable --now ssh.socket ssh.service || true",  # access is Tailscale SSH or `incus exec`
     ]
@@ -64,7 +66,7 @@ def user_data(c: Settings) -> str:
             }
         ],
         "package_update": True,
-        "packages": PACKAGES + [p for p in c["packages"] if p not in PACKAGES],
+        "packages": PACKAGES,
         "runcmd": run,
     }
     return "#cloud-config\n" + yaml.safe_dump(ci, sort_keys=False, width=10**6)

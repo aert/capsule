@@ -17,17 +17,14 @@ def test_every_command_name_is_a_subcommand_and_vice_versa():
     assert subcommands() - {"_complete"} == set(COMMANDS) - {"help"}
 
 
-def test_no_arguments_means_ls_and_a_vm_name_means_shell():
-    assert cli.normalise_argv([]) == ["ls"]
-    assert cli.normalise_argv(["acme"]) == ["shell", "acme"]
-    assert cli.normalise_argv(["acme", "ls", "-la"]) == ["shell", "acme", "ls", "-la"]
-    assert cli.normalise_argv(["new", "acme"]) == ["new", "acme"]
+def test_help_and_version_print_and_stop(capsys, cfg):
+    for argv in ([], ["help"], ["up", "--help"], ["--version"]):
+        assert cli.check_command(argv) is False
+        assert "capsule" in capsys.readouterr().out
 
 
-def test_help_prints_and_stops(capsys, cfg):
-    assert cli.normalise_argv(["help"]) is None
-    assert cli.normalise_argv(["new", "--help"]) is None
-    assert "Everyday" in capsys.readouterr().out
+def test_every_command_is_in_the_help():
+    assert [c for c in COMMANDS if c != "help" and c not in cli.HELP] == []
 
 
 def test_failures_become_a_message_hint_and_exit_status_one(monkeypatch, capsys):
@@ -44,13 +41,14 @@ def test_capsule_error_carries_its_hint():
     assert (str(error.value), error.value.hint) == ("message", "hint")
 
 
-def test_unknown_names_suggest_the_closest_command(cfg, fake_incus, monkeypatch, capsys):
-    monkeypatch.setattr(cli.os, "getuid", lambda: 1000)
-    monkeypatch.setattr("sys.argv", ["capsule", "lss"])
-    fake_incus.list_json("[]")
-    with pytest.raises(SystemExit):
-        cli.main()
-    assert "did you mean `capsule ls`" in capsys.readouterr().err
+@pytest.mark.parametrize(
+    ("word", "hint"),
+    [("statsu", "capsule status"), ("new", "capsule init"), ("snap", "snapshot save"), ("rm", "destroy")],
+)
+def test_unknown_and_renamed_commands_say_what_to_type(word, hint):
+    with pytest.raises(CapsuleError) as error:
+        cli.check_command([word])
+    assert hint in error.value.hint
 
 
 @pytest.mark.parametrize(
@@ -118,3 +116,26 @@ def test_docker_version(tmp_path, monkeypatch, out, version):
     assert docker_version() == version
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     assert docker_version() is None
+
+
+def test_setup_installs_qemu_for_the_architecture():
+    from capsule.commands.host import vm_packages
+
+    assert "qemu-system-x86" in vm_packages("x86_64")
+    assert "qemu-system-arm" in vm_packages("aarch64")
+
+
+@pytest.mark.parametrize(
+    ("policy", "ufw", "lifted"), [("DROP", False, True), ("DROP", True, False), ("ACCEPT", False, False)]
+)
+def test_setup_lifts_a_forward_drop_left_by_docker(tmp_path, monkeypatch, answer, policy, ufw, lifted):
+    from capsule.commands import host
+
+    (tmp_path / "sudo").write_text(f"#!/bin/sh\necho '-P FORWARD {policy}'\n")
+    (tmp_path / "sudo").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    monkeypatch.setattr(host, "ufw_enabled", lambda: ufw)
+    answer("y")
+    ran = []
+    host.lift_forward_drop(lambda *args: ran.append(args))
+    assert ran == ([("iptables", "-P", "FORWARD", "ACCEPT")] if lifted else [])
