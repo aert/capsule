@@ -127,10 +127,12 @@ flowchart TD
     F --> G
     B -->|"running, not provisioned"| H
     G --> H{"provisioned?"}
-    H -->|"no"| I["wait for cloud-init, check ids,<br/>provision, stamp"]
+    H -->|"no"| I["wait for cloud-init,<br/>check ids"]
     H -->|"yes"| J["forward ports"]
     I --> J
     B -->|"running, provisioned"| J
+    J -->|"first time, or --provision"| K["provision, stamp"]
+    K -->|"a step fails"| L["exit 1, not stamped"]
 ```
 
 ## Architecture decision records
@@ -171,7 +173,7 @@ Short records of the decisions that shape the code. If you want to change one, o
 
 ### ADR 7: Tools come from mise, installed globally
 **Context.** One declarative list is easier to review than per-tool installers.
-**Decision.** `mise:` entries run as `mise use -g -y <tool>`, one at a time; failures only warn. herdr itself is installed this way.
+**Decision.** `mise:` entries run as `mise use -g -y <tool>`, one at a time; a failure stops provisioning (ADR 19). herdr itself is installed this way.
 **Consequences.** Per-project versions stay in each project's `mise.toml`. If the user's dotfiles symlink mise's config, the tool list is written into the dotfiles repo.
 
 ### ADR 8: Tailscale for access; the ACL is printed, never pushed
@@ -227,7 +229,7 @@ Short records of the decisions that shape the code. If you want to change one, o
 
 ### ADR 19: Provisioning is repeatable
 **Context.** cloud-init runs once, so adding a package meant a rebuild.
-**Decision.** cloud-init sets up the user and base tools. `provision()` installs `packages`, dotfiles, `mise` and `run`, on the first `up` and then on request. Its commands run through `su -l`, so they have the user's groups (docker).
+**Decision.** cloud-init sets up the user and base tools. `provision()` installs `packages`, dotfiles, `mise` and `run`, on the first `up` and then on request. Its commands run through `su -l`, so they have the user's groups (docker). Like Vagrant, it stops at the first step that fails: the command exits 1, the VM stays up, and a first `up` is not marked provisioned, so `up` or `provision` does it again. Ports are forwarded before it, so a failure does not close them. `rebuild` puts the old VM back.
 **Consequences.** `run:` commands should be safe to repeat. Removing an entry uninstalls nothing.
 
 ### ADR 20: Ports are forwarded by systemd user sockets, not by Incus proxies

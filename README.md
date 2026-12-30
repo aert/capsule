@@ -206,7 +206,9 @@ sequenceDiagram
     C-->>You: ready, ports forwarded
 ```
 
-Provisioning runs once. Later `up`s only start the VM, unless you add `--provision` (also on `reload`). Since `run:` commands can run again, write them so that repeating them is safe. If the first `up` fails or you interrupt it, the VM is kept and the next `up` provisions it again from the start; if cloud-init itself failed, `capsule destroy` and start over.
+Provisioning runs once. Later `up`s only start the VM, unless you add `--provision` (also on `reload`). Since `run:` commands can run again, write them so that repeating them is safe.
+
+Provisioning stops at the first step that fails (a package, dotfiles, a tool, a `run:` command or joining Tailscale), and the command exits with status 1. The VM stays up, so you can look inside with `capsule ssh`; fix the cause, then `capsule provision`. If a command may fail without harm, write `command || true`. If the first `up` fails or you interrupt it, the VM is kept and the next `up` provisions it again from the start; if cloud-init itself failed, `capsule destroy` and start over.
 
 `suspend` pauses the VM but keeps its RAM in use. Use `halt` to free it.
 
@@ -278,7 +280,7 @@ capsule rebuild                            # start over from the Capsulefile
 
 In a project with several machines, put the machine first: `capsule snapshot save web before-upgrade`. Snapshots cover the VM's disk and settings, not synced folders (use git for those). They live on the same disk as the VM, so they are not backups: `incus export acme acme.tar.gz` makes one.
 
-`rebuild` creates a fresh VM and keeps the old one, stopped, as `acme-prev`. If it fails, the old VM is put back. You need it to change `box` or `user`, or to shrink the disk; `reload` and `provision` handle everything else. Removing a package or a tool from the file does not uninstall it.
+`rebuild` creates a fresh VM and keeps the old one, stopped, as `acme-prev`. If it fails, including a provisioning step, the new VM is deleted and the old one is put back. You need it to change `box` or `user`, or to shrink the disk; `reload` and `provision` handle everything else. Removing a package or a tool from the file does not uninstall it.
 
 **Capacity.** Each VM has a fixed RAM ceiling (8 GiB for `medium`). capsule warns when running VMs would exceed host RAM minus 4 GiB; nothing blocks.
 
@@ -424,6 +426,7 @@ Start with `capsule doctor`.
 | VM has no network or no IPv4 in `status` | Docker on the host sets the iptables FORWARD policy to DROP. Run `capsule setup` (it sets `ip-forward-no-drop` in `/etc/docker/daemon.json` and restarts Docker); `capsule doctor` checks it. Docker older than 28 lacks that option: upgrade it |
 | Synced files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, or the gid collides with a system group in the image (host ids below 1000). Set `user` to `name:1000:1000` in your config and `capsule rebuild` |
 | `ssh acme` fails | The VM is stopped or not on the tailnet. Check `tailscale status` in the VM and the ACL `ssh` rule. `capsule ssh` needs no Tailscale |
+| "could not install" or "command failed" | A provisioning step failed; its own output is just above. Fix the cause, then `capsule provision` |
 | "not on your tailnet" | No Tailscale key. Add it (see [Installation](#installation)), then `capsule provision` |
 | "config format version N, but this capsule understands up to M" | The config was written by a newer capsule: `uv tool upgrade capsule-vm` |
 

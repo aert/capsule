@@ -91,6 +91,71 @@ def test_provision_runs_again_on_demand(acme, capsule, fake_incus):
         assert any("-c make" in c for c in fake_incus.calls), command
 
 
+@pytest.mark.parametrize(
+    ("setting", "fails", "message"),
+    [
+        ("packages: [nope]", "apt-get install", "apt could not install"),
+        ("mise: [nope]", "mise use", "could not install 'nope@latest'"),
+        ("run: [make]", "-c make", "command failed in acme: make"),
+    ],
+)
+def test_a_failed_step_stops_provisioning(project, capsule, fake_incus, monkeypatch, capsys, setting, fails, message):
+    root = project("")
+    text = {"run": [], **{setting.split(":")[0]: [setting.split("[")[1][:-1]]}}
+    text["run"] = [*text["run"], "echo later"]
+    (root / "Capsulefile").write_text(json.dumps({**text, "forwarded_ports": ["3000:3000"]}))
+    monkeypatch.setenv("FAKE_FAIL", fails)
+    with pytest.raises(CapsuleError, match=message):
+        capsule("up", "--yes")
+    out = capsys.readouterr()
+    assert "is ready" not in out.out
+    assert "`capsule up` tries again" in out.err
+    assert not any("echo later" in c for c in fake_incus.calls)
+    assert any("3000" in c for c in fake_incus.calls if c.startswith("systemd-run"))  # still reachable
+    vm = fake_incus.vms["acme"]
+    assert vm["status"] == "Running"
+    assert "user.capsule.provisioned" not in vm["config"]
+    monkeypatch.delenv("FAKE_FAIL")
+    capsule("provision")  # finishes the interrupted first setup
+    assert any("echo later" in c for c in fake_incus.calls)
+    assert fake_incus.vms["acme"]["config"]["user.capsule.provisioned"] == "true"
+
+
+@pytest.mark.parametrize("command", [["provision"], ["up", "--provision"], ["reload", "--provision"]])
+def test_failed_provisioning_of_a_finished_vm(acme, capsule, fake_incus, monkeypatch, command):
+    (acme / "Capsulefile").write_text("run: [make]\n")
+    monkeypatch.setenv("FAKE_FAIL", "-c make")
+    with pytest.raises(CapsuleError, match="command failed"):
+        capsule(*command)
+    assert fake_incus.vms["acme"]["status"] == "Running"
+    assert fake_incus.vms["acme"]["config"]["user.capsule.provisioned"] == "true"
+
+
+def test_failed_dotfiles_and_tailscale_stop_provisioning(project, capsule, cfg, home, fake_incus, monkeypatch):
+    (home / "dots").mkdir()
+    (home / "dots" / "install").touch()
+    project("")
+    cfg("dotfiles: ~/dots/install\ntailscale: null\n")
+    monkeypatch.setenv("FAKE_FAIL", "./install")
+    with pytest.raises(CapsuleError, match="dotfiles install command failed"):
+        capsule("up")
+    cfg("")
+    monkeypatch.setenv("TS_AUTHKEY", "key")
+    monkeypatch.setenv("FAKE_FAIL", "tailscale up")
+    with pytest.raises(CapsuleError, match="could not join your tailnet"):
+        capsule("up")
+    assert any("rm -f /run/ts-authkey" in c for c in fake_incus.calls)
+
+
+def test_a_failed_step_undoes_a_rebuild(acme, capsule, fake_incus, monkeypatch):
+    (acme / "Capsulefile").write_text("run: [make]\n")
+    monkeypatch.setenv("FAKE_FAIL", "-c make")
+    with pytest.raises(CapsuleError, match="command failed"):
+        capsule("rebuild", "-y")
+    assert list(fake_incus.vms) == ["acme"]
+    assert fake_incus.vms["acme"]["config"]["user.capsule.provisioned"] == "true"
+
+
 def test_multi_machine(project, capsule, fake_incus):
     project("machines:\n  web: {}\n  db: {size: small}\n")
     capsule("up", "db")

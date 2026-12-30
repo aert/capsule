@@ -123,32 +123,35 @@ def check_ids(vm: str, c: Settings) -> None:
 
 
 def provision(vm: str, c: Settings) -> None:
-    """Install and run everything the config lists. Repeatable: `capsule provision` calls it on an existing VM."""
+    """Install and run everything the config lists. Repeatable: `capsule provision` calls it on an existing VM.
+
+    Stops at the first step that fails, like Vagrant: later steps may need it, and scripts must see the failure."""
+    again = "then run the command again"
     u = c["user"]["name"]
     if c["packages"]:
         step(f"Installing packages: {' '.join(c['packages'])}")
         names = " ".join(map(shlex.quote, c["packages"]))
         cmd = f"export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq -o Dpkg::Use-Pty=0 {names}"
         if incus("exec", vm, "--", "sh", "-c", cmd, check=False).returncode != 0:
-            warn("apt could not install the packages: check the names under 'packages', then run `capsule provision`")
+            die(f"apt could not install the packages in {vm}", f"check the names under 'packages', {again}")
     df = c["dotfiles"]
     if df:
         step(f"Running dotbot ({df['install']} in {df['path']})")
         if as_user(vm, u, in_folder(df["path"], df["install"])).returncode != 0:
-            warn("the dotfiles install command failed; check 'dotfiles' in your config, then run `capsule provision`")
+            die(f"the dotfiles install command failed in {vm}", f"check 'dotfiles' in your config, {again}")
     for spec in c["mise"]:
         step(f"Installing {spec} with mise")
         if as_user(vm, u, f"mise use -g -y {shlex.quote(spec)}").returncode != 0:
-            warn(
-                f"mise could not install '{spec}': check the name with `mise registry`, or use a backend such as "
-                "github:owner/repo"
+            die(
+                f"mise could not install '{spec}' in {vm}",
+                f"check the name with `mise registry`, or use a backend such as github:owner/repo, {again}",
             )
     # herdr's Claude hook, if herdr is installed
     as_user(vm, u, "if command -v herdr >/dev/null; then herdr integration install claude; fi")
     for cmd in c["run"]:
         step(f"Running: {cmd}")
         if as_user(vm, u, cmd).returncode != 0:
-            warn(f"command failed: {cmd}")
+            die(f"command failed in {vm}: {cmd}", f"fix it under 'run', {again}")
     join_tailscale(vm, c)
 
 
@@ -168,6 +171,6 @@ def join_tailscale(vm: str, c: Settings) -> None:
     try:
         up = ["tailscale", "up", "--auth-key=file:/run/ts-authkey", f"--hostname={vm}", f"--advertise-tags={tag}"]
         if incus("exec", vm, "--", *up, "--ssh", check=False).returncode != 0:
-            warn("could not join your tailnet: check the key and its tags, then run `capsule provision`")
+            die(f"{vm} could not join your tailnet", "check the key and its tags, then run the command again")
     finally:
         incus("exec", vm, "--", "rm", "-f", "/run/ts-authkey", check=False)

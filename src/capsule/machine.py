@@ -104,9 +104,9 @@ class Machine:
             self.resume()
         if self.state == "running" and stamp(self.info, "provisioned"):
             print(f"{self.vm}: already running (after a {CAPSULEFILE} change: capsule reload)")
+            self.forward(self.settings())
             if reprovision:
                 self.provision()
-            self.forward(self.settings())
             return
         c = self.settings()
         check_folders(c, self.label)
@@ -205,16 +205,18 @@ class Machine:
                 wait_provision(self.vm)
                 check_ids(self.vm, c)
             self.own_parents(c)
+            self.refresh()
+            self.forward(c)  # before provisioning, so a failed step does not leave the ports closed
             if first or reprovision:
                 provision(self.vm, c)
             if first:
                 self.set(provisioned="true")
         except (CapsuleError, KeyboardInterrupt):
-            if kept:
+            if kept and first:
                 print(f"\n{self.vm} was kept: `capsule up` tries again, `capsule destroy` removes it.", file=sys.stderr)
+            elif reprovision:
+                print(f"\n{self.vm} was left running: `capsule provision` tries again.", file=sys.stderr)
             raise
-        self.refresh()
-        self.forward(c)
         for m in c["synced_folders"]:
             print(f"    {m['source']} => {m['path']}" + (" (read-only)" if m["readonly"] else ""))
         print(f"{green('✓')} {bold(self.vm)} is ready: capsule ssh" + self.arg())
@@ -222,7 +224,10 @@ class Machine:
     def provision(self) -> None:
         c = self.settings()
         check_folders(c, self.vm)
-        provision(self.vm, c)
+        if stamp(self.info, "provisioned"):
+            provision(self.vm, c)
+        else:
+            self.boot(c)  # the first provisioning never finished: complete all of it
 
     def arg(self) -> str:
         """What to type after a command to mean this machine from its own project folder."""
