@@ -88,7 +88,7 @@ flowchart LR
 - A Linux host with hardware virtualisation (`kvm-ok` passes; enable VT-x/AMD-V in the firmware). Supported hosts: Debian 13+ and Ubuntu 24.04+, and derivatives (Pop!_OS, Mint, ...), all through apt. Developed on Pop!_OS 24.04; the other hosts are untested. `capsule setup` and `capsule doctor` warn on anything else but do not refuse. `sudo` must be installed (Debian's installer skips it when you set a root password).
 - [uv](https://docs.astral.sh/uv/), which installs capsule and its one dependency (PyYAML) in an isolated environment. Python 3.9 or newer.
 - Docker on the host is fine from Docker 28 on, once `capsule setup` has set `ip-forward-no-drop` (see below). Older Docker cuts the VMs off the network: upgrade it. Docker inside VMs always works.
-- A Tailscale account, with Tailscale on the host and on the devices you connect from. Optional: capsule works without it, VMs are then reachable only from the host, with `capsule ssh`.
+- A Tailscale account, with Tailscale on the host and on the devices you connect from. Optional: capsule works without it, VMs are then reachable only from the host, with `capsule ssh` or [`ssh`](#ssh-scp-and-editors).
 - systemd on the host, for `forwarded_ports`.
 - About 40 GB of free disk per VM (the default; `disk:` changes it) and RAM for the VMs you run at once.
 - Your user's uid and gid become the VM user's, so files in synced folders keep your ownership (virtiofs does not remap ids). Nothing to configure unless you want a different name.
@@ -216,7 +216,7 @@ Provisioning stops at the first step that fails (a package, dotfiles, a tool, a 
 
 | Part | Installed by | Repeated by `provision` |
 |---|---|---|
-| User, docker, node, devcontainers CLI, mise, Claude Code, Tailscale | cloud-init, at first boot | no |
+| User, docker, node, devcontainers CLI, mise, Claude Code, Tailscale, OpenSSH server (service off) | cloud-init, at first boot | no |
 | `packages:` | apt | yes |
 | Dotfiles | your dotbot folder, synced from the host, and its install script | yes |
 | `mise:` tools | `mise use -g`, global for the VM user. A project's own `mise.toml` overrides them | yes |
@@ -231,6 +231,22 @@ Provisioning stops at the first step that fails (a package, dotfiles, a tool, a 
 **Moving a project.** The VM is tied to the folder's path. If you move or rename the folder, the next `capsule up` in a terminal offers to link the old VM to it. A copy of a project gets its own VM.
 
 **Dotfiles.** `dotfiles`, in your personal config, is the host path of your dotbot install script, for example `~/dotfiles/install` (arguments may follow). Its folder is synced into the VM and the script runs from inside it, so editing your dotfiles on the host changes the VM at once. If the folder or script does not exist, capsule warns and skips it. If your dotfiles manage mise's global config through a symlink, `mise use -g` in a VM writes into your dotfiles repo.
+
+### SSH, scp and editors
+
+`capsule ssh` needs no setup. For tools that speak SSH (`scp`, `rsync`, `sshfs`, VS Code Remote, JetBrains Gateway), add the VM to your SSH config once, **above** any `Host *` block, then use its name:
+
+```bash
+capsule ssh-config >> ~/.ssh/config
+ssh acme
+scp report.pdf acme:
+rsync -a data/ acme:data/       # needs rsync on both sides: packages: [rsync]
+ssh -L 3000:localhost:3000 acme # reaches servers that listen on 127.0.0.1 in the VM
+```
+
+This works from this computer only, without Tailscale. Each connection goes through `incus exec` and starts its own SSH server in the VM, so no port is open. capsule creates one key for all your VMs, `~/.config/capsule/ssh_key`; its private half never enters a VM. The block still works after `reload` and `rebuild`. Delete it when you destroy the VM. The VM must be running. One made before this feature needs `capsule provision` once, which installs the SSH server.
+
+Unlike `capsule ssh`, `ssh acme` starts in the home folder, and `ssh acme <command>` does not load the login profile, so mise tools need `ssh acme "bash -lc '<command>'"`. Your ssh-agent is not forwarded. Editors that connect over SSH trust the server to some degree: with VS Code Remote, a compromised VM may be able to run code on your computer.
 
 ### Ports and networking
 
@@ -312,7 +328,7 @@ flowchart LR
 | `config.vm.synced_folder`, `network "forwarded_port"` | `synced_folders:`, `forwarded_ports:` |
 | `config.vm.provision "shell"` | `run:`, as the VM user (who has sudo) |
 | `config.vm.define` | `machines:` |
-| `vagrant ssh` with a key | `incus exec`; no key and no SSH server. `ssh-config` is for Tailscale SSH |
+| `vagrant ssh` with a key | `incus exec`, without a key. `ssh-config` gives `ssh` and `scp` the same route, with a key capsule creates |
 | `suspend` saves RAM to disk | `suspend` keeps it in RAM |
 | `box`, `plugin`, `cloud`, `package`, `--provider` | not available |
 
@@ -399,7 +415,7 @@ flowchart LR
 | `capsule snapshot save\|restore\|delete [machine] <name>` | Snapshots. `save -f` replaces, `restore -y` does not ask |
 | `capsule snapshot list [machine]` | List snapshots |
 | `capsule port [machine]` | Forwarded ports and the VM's address |
-| `capsule ssh-config [machine]` | An OpenSSH `Host` block, for Tailscale SSH |
+| `capsule ssh-config [machine]` | Settings for `~/.ssh/config`, so `ssh`, `scp`, `rsync` and editors reach the VM. Needs no Tailscale |
 | `capsule validate` / `config [machine]` | Check the Capsulefile / show the effective settings |
 | `capsule setup` / `doctor` | One-time host setup / check host and config |
 | `capsule acl` | Print the Tailscale policy for your VMs |
@@ -425,7 +441,8 @@ Start with `capsule doctor`.
 | A mise tool "could not be installed" | The name is not in mise's registry (`mise registry <name>`) or the download failed. Use a backend such as `github:owner/repo@latest`; the VM works without it |
 | VM has no network or no IPv4 in `status` | Docker on the host sets the iptables FORWARD policy to DROP. Run `capsule setup` (it sets `ip-forward-no-drop` in `/etc/docker/daemon.json` and restarts Docker); `capsule doctor` checks it. Docker older than 28 lacks that option: upgrade it |
 | Synced files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, or the gid collides with a system group in the image (host ids below 1000). Set `user` to `name:1000:1000` in your config and `capsule rebuild` |
-| `ssh acme` fails | The VM is stopped or not on the tailnet. Check `tailscale status` in the VM and the ACL `ssh` rule. `capsule ssh` needs no Tailscale |
+| `ssh acme` fails on this computer | The VM is stopped (`capsule up`), or its block is missing from `~/.ssh/config` or below a `Host *` block: `capsule ssh-config` prints it |
+| `ssh acme` fails from another device | The VM is stopped or not on the tailnet. Check `tailscale status` in the VM and the ACL `ssh` rule. `capsule ssh` needs no Tailscale |
 | "could not install" or "command failed" | A provisioning step failed; its own output is just above. Fix the cause, then `capsule provision` |
 | "not on your tailnet" | No Tailscale key. Add it (see [Installation](#installation)), then `capsule provision` |
 | "config format version N, but this capsule understands up to M" | The config was written by a newer capsule: `uv tool upgrade capsule-vm` |
@@ -455,7 +472,7 @@ Designed for one person's own machine, not a multi-tenant system. What it does a
 
 ## Project status
 
-Early (0.2). Tried end to end with real VMs on Pop!_OS 24.04, Incus 6.0 and Docker 29: `setup`, provisioning with the starter tools and a dotfiles folder, synced folders and their ownership, the approval question, `ssh`, `forwarded_ports`, `reload` with a new size and disk, `snapshot`, `suspend`, `rebuild`, several machines, moving a project, and the isolation between projects. **Not verified:** Tailscale, other hosts, and a real dotbot repository. The path to check a host:
+Early (0.2). Tried end to end with real VMs on Pop!_OS 24.04, Incus 6.0 and Docker 29: `setup`, provisioning with the starter tools and a dotfiles folder, synced folders and their ownership, the approval question, `ssh`, OpenSSH through `ssh-config` (`ssh`, `scp`, `sftp`, `rsync`, `-L`), `forwarded_ports`, `reload` with a new size and disk, `snapshot`, `suspend`, `rebuild`, several machines, moving a project, and the isolation between projects. **Not verified:** Tailscale, other hosts, and a real dotbot repository. The path to check a host:
 
 1. Install, `capsule setup`, log out and in, `capsule doctor`.
 2. In an empty folder: `capsule init`, uncomment `forwarded_ports`, `capsule up`. Likely failure points: cloud-init (a package or installer URL), the gid created with `bootcmd`, the dotbot run, a mise tool.
@@ -466,7 +483,7 @@ Early (0.2). Tried end to end with real VMs on Pop!_OS 24.04, Incus 6.0 and Dock
 
 With Docker on the host: after `capsule setup` and a reboot, VMs still get an IPv4 address and reach the internet, and `docker run --rm alpine ping -c1 1.1.1.1` works on the host.
 
-**Also not verified:** `capsule setup` on Debian 13 and Ubuntu 24.04+ hosts (only their package names were checked: `incus`, `virtiofsd` and `cpu-checker` exist in their repositories), and that `herdr machine add <vm>` (one window across all VMs, over Tailscale SSH) works. **Possible hardening:** pin or checksum the downloaded installers.
+**Also not verified:** `capsule setup` on Debian 13 and Ubuntu 24.04+ hosts (only their package names were checked: `incus`, `virtiofsd` and `cpu-checker` exist in their repositories), VS Code Remote and JetBrains through `ssh-config`, and that `herdr machine add <vm>` (one window across all VMs, over Tailscale SSH) works. **Possible hardening:** pin or checksum the downloaded installers.
 
 ## Contributing
 

@@ -127,6 +127,14 @@ def provision(vm: str, c: Settings) -> None:
 
     Stops at the first step that fails, like Vagrant: later steps may need it, and scripts must see the failure."""
     again = "then run the command again"
+    if incus("exec", vm, "--", "test", "-x", "/usr/sbin/sshd", check=False, capture=True).returncode != 0:
+        step("Installing the SSH server used by `capsule ssh-config`")  # VMs made before it was a base package
+        cmd = (
+            "export DEBIAN_FRONTEND=noninteractive; systemctl mask -q ssh.service ssh.socket 2>/dev/null; "  # never listens
+            "apt-get update -qq && apt-get install -y -qq -o Dpkg::Use-Pty=0 openssh-server"
+        )
+        if incus("exec", vm, "--", "sh", "-c", cmd, check=False).returncode != 0:
+            die(f"apt could not install openssh-server in {vm}", "check its network, then run the command again")
     u = c["user"]["name"]
     if c["packages"]:
         step(f"Installing packages: {' '.join(c['packages'])}")

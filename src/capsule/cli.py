@@ -52,7 +52,7 @@ capsule: a lightweight Vagrant for Incus. One VM per project, described by its C
   capsule snapshot save | restore | delete [machine] <name>
   capsule snapshot list [machine]
   capsule port [machine]          forwarded ports and the VM's address
-  capsule ssh-config [machine]    an OpenSSH config block (needs Tailscale)
+  capsule ssh-config [machine]    OpenSSH settings for ssh, scp, rsync and editors
   capsule validate                check the Capsulefile
   capsule config [machine]        show the effective settings
 

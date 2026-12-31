@@ -39,13 +39,17 @@ def user_data(c: Settings) -> str:
         f"install -d -o {u} -g {u} {home}/.claude",  # herdr's Claude integration writes hooks here
         "curl -fsSL https://tailscale.com/install.sh | sh",  # installed here, enrolled by `provision`
         "systemctl enable docker tailscaled",
-        "systemctl disable --now ssh.socket ssh.service || true",  # access is Tailscale SSH or `incus exec`
+        "systemctl stop ssh.socket ssh.service || true",  # for a box where it was already running
     ]
     ci = {
         "groups": ["docker", "sudo"],
         "bootcmd": [
-            f"getent group {u} >/dev/null || groupadd -g {c['user']['gid']} {u}"
-        ],  # runs before users are created
+            # before users are created
+            f"getent group {u} >/dev/null || groupadd -g {c['user']['gid']} {u}",
+            # before openssh-server is installed, so it never listens: `ssh-config` starts sshd per connection.
+            # Once, so that you can turn the service on yourself.
+            "cloud-init-per once capsule-ssh systemctl mask ssh.service ssh.socket",
+        ],
         "users": [
             {
                 "name": u,

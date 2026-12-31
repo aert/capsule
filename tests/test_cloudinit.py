@@ -26,3 +26,9 @@ def test_folder_parents_are_created_owned_by_the_user(cfg, tmp_path):
 def test_tools_come_from_mise_not_curl_installers(cfg):
     runcmd = yaml.safe_load(user_data(resolve()))["runcmd"]
     assert not any("herdr.dev" in command for command in runcmd)
+
+
+def test_the_ssh_server_is_masked_before_it_is_installed(cfg):
+    data = yaml.safe_load(user_data(resolve()))
+    assert "openssh-server" in data["packages"]
+    assert any("systemctl mask ssh.service ssh.socket" in c for c in data["bootcmd"])

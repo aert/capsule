@@ -17,6 +17,11 @@ def config_path() -> Path:
     return Path(override).expanduser() if override else xdg_config() / "capsule" / "config.yml"
 
 
+def ssh_key_path() -> Path:
+    """The private key `capsule ssh-config` creates. The VMs only ever see its public half."""
+    return xdg_config() / "capsule" / "ssh_key"
+
+
 def legacy_config_path() -> Path:
     """Where capsule 0.1 kept its single config file. Never read, only mentioned."""
     return xdg_config() / "capsule.yml"

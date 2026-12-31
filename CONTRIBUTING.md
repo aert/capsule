@@ -242,6 +242,11 @@ Short records of the decisions that shape the code. If you want to change one, o
 **Decision.** Each project gets a bridge, `cap-<hash of its folder>`, and an Incus network ACL of the same name: out to public IPv4 addresses and the personal `network_access` entries, in from the host only. `Machine.connect` applies both on creation and on `reload`, so older VMs move over; networks no VM uses are deleted. A bridge per project is needed because Incus 6.0 filters only at the edge of a bridge. Private ranges are left out of the allowed ones, not rejected, because Incus applies reject rules before allow rules, which would defeat the exceptions.
 **Consequences.** No sudo: `incus-admin` may manage networks. DNS, DHCP and ping to the gateway cannot be blocked. The host's public addresses are read when the rules are written, so they are only refreshed by `reload`. IPv6 is off on these networks. With ufw enabled, the user must allow the `cap+` interfaces. Exceptions apply to all VMs.
 
+### ADR 22: SSH through `incus exec`, with one server per connection
+**Context.** `ssh-config` only worked with Tailscale, but `scp`, `rsync` and editors need real SSH.
+**Decision.** `ssh-config` prints a `Host` block whose `ProxyCommand` runs `sshd -i` in the VM through `incus exec`. All server options are on that command line (`-f /dev/null`). The accepted key is passed with `AuthorizedKeysCommand=/bin/echo <key>`. capsule creates one key pair, `~/.config/capsule/ssh_key`, the first time.
+**Consequences.** Nothing listens in the VM and no key is kept in sync there. The VM only needs `openssh-server`, a base package whose service is masked before it is installed; `provision` installs it in older VMs. Whoever can use the block already controls the VM through Incus, so the key grants nothing new, and checking host keys would add nothing: Incus decides which VM answers. The block turns agent and X11 forwarding off on the client, because a VM's root could replace its sshd. The key is the only file capsule creates besides the personal config; losing it only means printing the block again. Works from the host only; other devices use Tailscale SSH.
+
 ## Development process
 
 ```mermaid

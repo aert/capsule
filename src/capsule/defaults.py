@@ -57,7 +57,18 @@ FOLDER_KEYS = {"source", "path", "readonly"}
 PORT_KEYS = {"guest", "host", "host_ip"}
 
 
-PACKAGES = ["git", "sudo", "docker.io", "build-essential", "curl", "jq", "nodejs", "npm", "ca-certificates"]
+PACKAGES = [
+    "git",
+    "sudo",
+    "docker.io",
+    "build-essential",
+    "curl",
+    "jq",
+    "nodejs",
+    "npm",
+    "ca-certificates",
+    "openssh-server",
+]
 
 
 CAPSULEFILE = "Capsulefile"

@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import subprocess
 
 import pytest
 
@@ -154,6 +155,15 @@ def test_a_failed_step_undoes_a_rebuild(acme, capsule, fake_incus, monkeypatch):
         capsule("rebuild", "-y")
     assert list(fake_incus.vms) == ["acme"]
     assert fake_incus.vms["acme"]["config"]["user.capsule.provisioned"] == "true"
+
+
+def test_provision_adds_the_ssh_server_to_older_vms(acme, capsule, fake_incus, monkeypatch):
+    fake_incus.forget_calls()
+    capsule("provision")
+    assert not any("openssh-server" in c for c in fake_incus.calls)
+    monkeypatch.setenv("FAKE_FAIL", "test -x /usr/sbin/sshd")
+    capsule("provision")
+    assert any("mask -q ssh.service" in c and "install" in c and "openssh-server" in c for c in fake_incus.calls)
 
 
 def test_multi_machine(project, capsule, fake_incus):
@@ -402,16 +412,39 @@ def test_status_shows_the_bridge_address_and_leftovers(acme, capsule, capsys):
     assert "acme is no longer in the Capsulefile" in out
 
 
-def test_config_acl_and_ssh_config(acme, capsule, cfg, capsys):
+def test_config_and_acl(acme, capsule, cfg, capsys):
     cfg("size: small\nuser: dev:1000:1000\n")
     capsule("config")
     assert "cpu: 2" in capsys.readouterr().out
     capsule("acl")
     assert "tag:cust-acme" in capsys.readouterr().out
+
+
+def test_ssh_config_needs_no_tailscale(acme, capsule, home, capsys, tmp_path):
+    capsys.readouterr()
     capsule("ssh-config")
-    assert "Host acme" in capsys.readouterr().out
-    cfg("tailscale: null\n")
-    with pytest.raises(CapsuleError, match="Tailscale"):
+    block = capsys.readouterr().out
+    key = home / ".config" / "capsule" / "ssh_key"
+    assert key.stat().st_mode & 0o777 == 0o600
+    public = key.with_suffix(".pub").read_text().split()[1]
+    assert public in block
+    assert key.read_text().splitlines()[1] not in block  # the private half stays in its file
+    capsule("ssh-config", "acme")
+    assert capsys.readouterr().out == block  # the key is made once
+    file = tmp_path / "ssh_config"
+    file.write_text(block + "Host *\n  ForwardAgent yes\n")
+    read = subprocess.run(["ssh", "-G", "-F", str(file), "acme"], capture_output=True, text=True, check=True).stdout
+    assert f"identityfile {key}\n" in read
+    assert "forwardagent no\n" in read
+    assert "proxycommand incus exec acme --force-noninteractive -- sh -c " in read
+
+
+def test_ssh_config_with_an_unreadable_key(acme, capsule, home):
+    key = home / ".config" / "capsule" / "ssh_key"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("junk")
+    key.chmod(0o600)
+    with pytest.raises(CapsuleError, match="cannot read the SSH key"):
         capsule("ssh-config")
 
 
