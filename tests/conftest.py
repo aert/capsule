@@ -94,6 +94,11 @@ elif cmd == "config" and rest[0] == "unset":
 elif cmd in ("start", "resume"):
     start(vm(rest[0]))
 elif cmd == "stop":
+    lost = state / "lost-stops"  # how many shutdown requests the VM still misses
+    left = int(lost.read_text()) if lost.exists() else 0
+    if left and "--force" not in rest:
+        lost.write_text(str(left - 1))
+        sys.exit("Error: Failed shutting down instance")
     vm(rest[0]).update(status="Stopped", state=None)
 elif cmd == "pause":
     vm(rest[0])["status"] = "Frozen"

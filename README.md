@@ -443,6 +443,7 @@ Start with `capsule doctor`.
 | Synced files show the wrong owner or group, or `nobody` | The VM user's uid/gid differs from yours, or the gid collides with a system group in the image (host ids below 1000). Set `user` to `name:1000:1000` in your config and `capsule rebuild` |
 | `ssh acme` fails on this computer | The VM is stopped (`capsule up`), or its block is missing from `~/.ssh/config` or below a `Host *` block: `capsule ssh-config` prints it |
 | `ssh acme` fails from another device | The VM is stopped or not on the tailnet. Check `tailscale status` in the VM and the ACL `ssh` rule. `capsule ssh` needs no Tailscale |
+| "did not shut down within 3 minutes" | Something in the VM blocks the shutdown. Try again, or `capsule halt --force`, which is like pulling the plug |
 | "could not install" or "command failed" | A provisioning step failed; its own output is just above. Fix the cause, then `capsule provision` |
 | "not on your tailnet" | No Tailscale key. Add it (see [Installation](#installation)), then `capsule provision` |
 | "config format version N, but this capsule understands up to M" | The config was written by a newer capsule: `uv tool upgrade capsule-vm` |

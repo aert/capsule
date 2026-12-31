@@ -363,6 +363,22 @@ def test_a_failed_rebuild_puts_the_old_vm_back(acme, capsule, fake_incus, monkey
     assert "was kept" not in capsys.readouterr().err
 
 
+def test_halt_repeats_a_shutdown_request_the_vm_missed(acme, capsule, fake_incus):
+    (fake_incus.dir / "lost-stops").write_text("2")
+    capsule("halt")
+    assert fake_incus.vms["acme"]["status"] == "Stopped"
+    assert sum(c.startswith("stop acme") for c in fake_incus.calls) == 3
+
+
+def test_halt_gives_up_and_suggests_force(acme, capsule, fake_incus):
+    (fake_incus.dir / "lost-stops").write_text("99")
+    with pytest.raises(CapsuleError, match="did not shut down") as error:
+        capsule("halt")
+    assert "--force" in error.value.hint
+    capsule("halt", "--force")
+    assert fake_incus.vms["acme"]["status"] == "Stopped"
+
+
 def test_suspend_and_resume(acme, capsule, fake_incus):
     capsule("suspend")
     assert fake_incus.vms["acme"]["status"] == "Frozen"

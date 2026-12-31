@@ -23,7 +23,7 @@ from typing import Any
 from capsule.cloudinit import user_data
 from capsule.defaults import CAPSULEFILE, DEFAULT_MACHINE
 from capsule.errors import CapsuleError, die
-from capsule.incus import incus, instances, runs_vms, vm_ip, wait_agent
+from capsule.incus import incus, instances, runs_vms, shut_down, vm_ip, wait_agent
 from capsule.network import ensure_network, remove_unused
 from capsule.ports import close_ports, describe, open_ports
 from capsule.project import Project, find_project, load_project
@@ -314,7 +314,10 @@ class Machine:
         if self.state == "suspended" and not force:  # a paused VM cannot react to a shutdown request
             self.resume()
         step(f"Stopping {self.vm}")
-        incus("stop", self.vm, *(["--force"] if force else []))
+        if force:
+            incus("stop", self.vm, "--force")
+        else:
+            shut_down(self.vm)
         self.info["status"] = "Stopped"
 
     def reload(self, reprovision: bool = False, yes: bool = False) -> None:

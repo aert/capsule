@@ -58,6 +58,23 @@ def wait_agent(vm: str) -> None:
     die(f"{vm} did not become ready in time", f"check: incus info {vm}")
 
 
+def shut_down(vm: str) -> None:
+    """Ask the VM to shut down, repeating the request until it has.
+
+    The request is a press of the power button. Early in the boot nothing in the VM listens to it yet, so it is lost,
+    and Incus itself would wait for ever. Pressing again during a slow shutdown does no harm."""
+    for seconds in (5, 10, 15, 30, 60, 60):
+        r = incus("stop", vm, "--timeout", seconds, check=False, capture=True)
+        # It can also stop between two requests, which makes the next one fail.
+        if r.returncode == 0 or any(i["name"] == vm and i["status"] == "Stopped" for i in instances()):
+            return
+    die(
+        f"{vm} did not shut down within 3 minutes"
+        + (f": {r.stderr.strip().splitlines()[0]}" if r.stderr.strip() else ""),
+        f"try again, or cut its power: capsule halt --force {vm}",
+    )
+
+
 def as_user(vm: str, user: str, cmd: str) -> subprocess.CompletedProcess[str]:
     """Run a command line in a login shell of the VM user (so with its groups, docker included)."""
     return incus("exec", vm, "--", "su", "-l", user, "-c", cmd, check=False)
